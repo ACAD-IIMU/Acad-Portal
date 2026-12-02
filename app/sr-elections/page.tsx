@@ -27,7 +27,7 @@
 // submit would 500.
 
 import { createClient, createAdminClient } from '@/lib/supabase/server';
-import { formatSrTime, srElectionFor, srPhase } from '@/lib/srElections';
+import { formatSrTime, srCelebrating, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
 import { subjectDisplayName } from '@/lib/subjectFullNames';
 import Sidebar from '@/components/Sidebar';
 import UserMenu from '@/components/UserMenu';
@@ -35,7 +35,7 @@ import NominationForm from './NominationForm';
 import VotingForm from './VotingForm';
 import SrElectionsTabs from './Tabs';
 import LaunchBanner from './LaunchBanner';
-import Results from './Results';
+import Results, { type SrRow } from './Results';
 import type { ReactNode } from 'react';
 
 // Per-student data (own enrollments, own nomination state) — never cache/serve stale.
@@ -207,6 +207,7 @@ export default async function SrElectionsPage() {
   // Skipped entirely while resultsReady is false — assignments only exist once
   // votes are tallied, after voting closes, so there's nothing to query yet.
   let resultsContent: ReactNode;
+  let srCount = 0;
   if (!resultsReady) {
     resultsContent = notice(
       `Results are posted after voting closes on ${formatSrTime(election.votingCloseAt)}.`
@@ -215,30 +216,26 @@ export default async function SrElectionsPage() {
     const admin = createAdminClient();
     const { data: srAssignments } = await admin
       .from('sr_assignments')
-      .select('subject_id, section_id, subjects(name), sections(section_label), students(full_name, reg_no, email, phone)')
+      .select('subject_id, section_id, student_id, subjects(name), sections(section_label), students(full_name, reg_no, email, phone)')
       .eq('term', TERM);
 
-    // Scope Results to the viewer's OWN classes: for every subject the viewer
-    // is enrolled in this term, show the SR of the exact section they sit in.
+    // Split Results into the viewer's OWN classes (shown first, as "Your
+    // SRs") and everyone else's ("All other SRs"). Every SR is listed; `mine`
+    // only decides which group a card goes in.
     //
     // Match on (subject_id, section_id) PAIRS — never on one section label.
     // An earlier version (8bdee35, 26 Sep 2026) read a single enrollment row
     // and kept only assignments whose section_label equalled it, on the
     // assumption that a student is in the same section for every subject in a
     // term. That holds for MBA1 in Terms I–II, but NOT for MBA2 from Term III
-    // on, where sections vary per subject (and electives). For MBA2/Term V it
-    // hid every subject the viewer takes in a different section, and showed
-    // Sec-X SRs for subjects the viewer doesn't take at all. `.limit(1)` with
-    // no order also made which label won effectively arbitrary.
+    // on, where sections vary per subject (and electives).
     //
     // Null-safe on section: if either the assignment or the enrollment has no
     // section (unsectioned elective), match on subject alone.
     //
     // Read via the regular (RLS-bound) `supabase` client, not `admin` — this
-    // is the viewer's own enrollment data.
-    //
-    // If the viewer has no enrollments for this term at all (data not loaded
-    // yet), fall back to showing everything rather than silently nothing.
+    // is the viewer's own enrollment data. With no enrollments loaded for the
+    // term, nothing is `mine` and Results shows one combined list.
     const { data: viewerEnrollments } = await supabase
       .from('enrollments')
       .select('subject_id, section_id')
@@ -253,19 +250,43 @@ export default async function SrElectionsPage() {
           (e.section_id == null || sectionId == null || e.section_id === sectionId)
       );
 
-    const resultsRows = (srAssignments ?? [])
-      .filter((r: any) => enrolled.length === 0 || isViewersClass(r.subject_id, r.section_id ?? null))
+    // Disputes (lib/srElections.ts): only for the term just elected, never for
+    // the previous term's results shown before an election opens. A dispute is
+    // an email the student sends ACAD from their own Gmail (see Results.tsx).
+    const disputesOpen = !showingPrevious && srDisputesOpen(election);
+    const resultsRows: SrRow[] = (srAssignments ?? [])
       .map((r: any) => ({
+        subjectId: r.subject_id as string,
+        sectionId: (r.section_id ?? null) as string | null,
         subjectName: subjectDisplayName(r.subjects?.name, TERM) || '—',
         sectionLabel: r.sections?.section_label ?? null,
         fullName: r.students?.full_name ?? '—',
         regNo: r.students?.reg_no ?? '—',
         email: r.students?.email ?? '—',
-        phone: r.students?.phone ?? null
+        phone: r.students?.phone ?? null,
+        mine: isViewersClass(r.subject_id, r.section_id ?? null),
+        isViewer: r.student_id === student.id
       }))
       .sort((a, b) => a.subjectName.localeCompare(b.subjectName) || (a.sectionLabel ?? '').localeCompare(b.sectionLabel ?? ''));
 
-    resultsContent = <Results rows={resultsRows} />;
+    srCount = new Set(resultsRows.map((r) => r.regNo)).size; // people, not seats: some hold two
+    resultsContent = (
+      <Results
+        rows={resultsRows}
+        disputes={
+          disputesOpen && election.disputesCloseAt
+            ? {
+                term: TERM,
+                closesAtLabel: formatSrTime(election.disputesCloseAt),
+                viewerName: student.full_name,
+                viewerRegNo: student.reg_no,
+                viewerEmail: student.email,
+                batchLabel: student.batch_label
+              }
+            : null
+        }
+      />
+    );
   }
 
   return (
@@ -287,6 +308,19 @@ export default async function SrElectionsPage() {
               {election.term} SR nominations open on{' '}
               <b className="text-ink">{formatSrTime(election.nominationsOpenAt)}</b> — the last SR
               election of your MBA. Until then, here are the {TERM} SRs who held the fort.
+            </p>
+          </LaunchBanner>
+        )}
+        {/* The new SRs are in: same confetti as the nominations launch, until
+            celebrateUntil (lib/srElections.ts). Only once some SRs are published,
+            so it never celebrates an empty Results tab. */}
+        {!showingPrevious && srCount > 0 && srCelebrating(election) && (
+          <LaunchBanner id={`${election.term}-results`}>
+            <p className="font-display text-base font-semibold text-brand-900">
+              The final roll call.
+            </p>
+            <p className="mt-1">
+              The last SRs of your MBA are in. Yours are right up top.
             </p>
           </LaunchBanner>
         )}
