@@ -3,7 +3,8 @@ import { createAdminClient } from '@/lib/supabase/server';
 import { runAutoSubscribe } from '@/lib/calendarFeeds';
 import { openGate, closeGate } from '@/lib/syncGate';
 
-// Called by the Apps Script inside acad@ at the end of every run (every 30 minutes): adds any
+// Called by the Apps Script inside acad@ at the end of a run (every 10 minutes) — skipped
+// when /api/calendar/invites/plan already answered feedsQuiet: true. Adds any
 // missing ACAD section calendars for students NOT in direct mode who granted the calendar-list
 // permission. Anything not finished is picked up on the next run.
 //

@@ -3,7 +3,7 @@
  * ================================
  * Lives inside acad@iimu.ac.in (script.google.com), NOT in the portal.
  *
- * Every 30 minutes it:
+ * Every RUN_EVERY_MINUTES (10) minutes it:
  *   0. checks whether either timetable sheet was edited (Google Drive "last updated" time —
  *      free, no portal involved) and, only if one was, asks the portal to re-read it
  *      (GET /api/sync-timetable). This replaced cron-job.org in Nov 2026.
@@ -40,6 +40,15 @@ var CALENDAR_ID = 'primary';               // acad@'s own calendar (old guest in
 var TIME_BUDGET_MS = 4.5 * 60 * 1000;      // Apps Script stops runs at 6 minutes
 var PAUSE_BETWEEN_CALLS_MS = 150;          // be gentle with Google's rate limits
 var ALERT_EVERY_HOURS = 6;                 // don't email acad@ about the same problem more often
+var ALERT_ACCESS_EVERY_HOURS = 24;         // sheet-sharing warnings: students aren't affected (hourly
+                                           // fallback), so a daily reminder is enough
+
+// How often the timer runs. Apps Script only allows 1, 5, 10, 15 or 30.
+// 10, not 5: a timetable edit reaches calendars within ~13 min (3 min settle + up to 10), and a
+// run can last up to ~5.5 min (TIME_BUDGET_MS + portal calls) — at 5 minutes the lock below
+// would regularly turn the next run away. A quiet run is one cheap portal call (it skips when
+// nothing changed), so this is not a cost question. Change it here, then run setupOnce() again.
+var RUN_EVERY_MINUTES = 10;
 
 // Timetable sheets the portal reads (same file IDs as BATCH_CONFIGS in
 // app/api/sync-timetable/route.ts — if a batch moves to a new file, change it in both places).
@@ -52,16 +61,19 @@ var FALLBACK_EVERY_MINUTES = 60; // if acad@ can't see a sheet in Drive, ask the
 var NIGHT_FROM_HOUR = 23;        // IST: no calendar runs from 11 PM ...
 var NIGHT_TO_HOUR = 6;           // ... to 6 AM, unless a timetable sheet was edited
 
-/** Run once by hand after pasting the script. Creates the 30-minute timer and shows a preview.
- *  30, not 5: every run wakes a Vercel function, and Vercel Hobby only includes 4 CPU-hours a
- *  month (Nov 2026). Don't lower this without checking Vercel → Usage → Fluid Active CPU. */
+/** Run once by hand after pasting the script (and again after changing RUN_EVERY_MINUTES).
+ *  Replaces any existing timer with one every RUN_EVERY_MINUTES and shows a preview.
+ *  Safe to run again: it never leaves two timers behind. */
 function setupOnce() {
+  if ([1, 5, 10, 15, 30].indexOf(RUN_EVERY_MINUTES) === -1) {
+    throw new Error('RUN_EVERY_MINUTES must be 1, 5, 10, 15 or 30 (Apps Script limit), not ' + RUN_EVERY_MINUTES);
+  }
   getSecret_(); // stops here with a clear message if the secret is missing
   ScriptApp.getProjectTriggers().forEach(function (t) {
     if (t.getHandlerFunction() === 'runCalendarSync') ScriptApp.deleteTrigger(t);
   });
-  ScriptApp.newTrigger('runCalendarSync').timeBased().everyMinutes(30).create();
-  Logger.log('Timer created: runCalendarSync will run every 30 minutes.');
+  ScriptApp.newTrigger('runCalendarSync').timeBased().everyMinutes(RUN_EVERY_MINUTES).create();
+  Logger.log('Timer created: runCalendarSync will run every ' + RUN_EVERY_MINUTES + ' minutes.');
   previewPlan();
 }
 
@@ -83,12 +95,12 @@ function runCalendarSync() {
     try {
       timetableSynced = checkTimetables_();
     } catch (e) {
-      Logger.log('Timetable check failed (will retry in 30 minutes): ' + e);
+      Logger.log('Timetable check failed (will retry in ' + RUN_EVERY_MINUTES + ' minutes): ' + e);
     }
 
-    // Night: nobody needs calendar changes at 2 AM, and every run wakes a Vercel function
-    // (Hobby plan: 4 CPU-hours a month). Skip — unless a sheet was just edited, so a late
-    // change still reaches calendars and phones straight away.
+    // Night: nobody needs calendar changes at 2 AM, so don't wake the portal for nothing.
+    // Skip — unless a sheet was just edited, so a late change still reaches calendars and
+    // phones straight away.
     if (isNight_() && !timetableSynced) return;
 
     var plan = callPortal_('post', '/api/calendar/invites/plan', {});
@@ -98,6 +110,7 @@ function runCalendarSync() {
         plan.reason + '\n\nNothing has been changed on anyone’s calendar.');
       return;
     }
+    clearAlert_('held');
 
     var started = Date.now();
     var results = [];
@@ -112,21 +125,25 @@ function runCalendarSync() {
     }
 
     // Add missing section calendars to students' own Google Calendars. A problem here
-    // never stops the calendar sync — it is simply retried in 30 minutes.
-    try {
-      callPortal_('post', '/api/calendar/feeds/subscribe', {});
-    } catch (e) {
-      Logger.log('Adding calendars to students failed (will retry): ' + e);
+    // never stops the calendar sync — it is simply retried next run. Skipped when the portal
+    // already said that pass has nothing to do (feedsQuiet), so a quiet run is ONE portal call.
+    if (!(plan.skipped && plan.feedsQuiet)) {
+      try {
+        callPortal_('post', '/api/calendar/feeds/subscribe', {});
+      } catch (e) {
+        Logger.log('Adding calendars to students failed (will retry): ' + e);
+      }
     }
 
     var failed = results.filter(function (r) { return !r.ok; });
     if (failed.length > 0) {
       alertOnce_('failed', 'ACAD calendar sync: ' + failed.length + ' change(s) failed',
         failed.slice(0, 10).map(function (r) { return r.op + ' ' + r.summary + ' — ' + r.error; }).join('\n') +
-        '\n\nThey will be retried automatically every 30 minutes.');
+        '\n\nThey will be retried automatically every ' + RUN_EVERY_MINUTES + ' minutes.');
     } else {
-      PropertiesService.getScriptProperties().deleteProperty('ALERT_error');
+      clearAlert_('failed');
     }
+    clearAlert_('error'); // reached the end without an error
   } catch (e) {
     alertOnce_('error', 'ACAD calendar sync stopped with an error', String((e && e.stack) || e));
     throw e;
@@ -254,6 +271,9 @@ function checkTimetables_() {
     var lastUpdated = null;
     try {
       lastUpdated = DriveApp.getFileById(TIMETABLES[batch]).getLastUpdated().getTime();
+      clearAlert_('tt_access_' + batch, 'ACAD timetable: acad@ can open the ' + batch + ' sheet again',
+        'acad@ can read the ' + batch + ' timetable again, so changes reach the portal within ' +
+        'minutes instead of hourly. Nothing else to do.');
     } catch (e) {
       // acad@ can't open this sheet (not shared with it?). Fall back to asking the portal
       // hourly — the portal checks the sheet itself and skips cheaply when nothing changed.
@@ -264,7 +284,9 @@ function checkTimetables_() {
       alertOnce_('tt_access_' + batch, 'ACAD timetable: acad@ cannot open the ' + batch + ' sheet',
         'acad@ could not read the ' + batch + ' timetable file in Google Drive (' + e + ').\n\n' +
         'Timetable changes still reach the portal, but only hourly. Share the sheet with ' +
-        'acad@iimu.ac.in (Viewer is enough) to make it near-instant again.');
+        'acad@iimu.ac.in (Viewer is enough) to make it near-instant again.\n\n' +
+        'You will get this reminder at most once a day, and one "can open it again" email once it is fixed.',
+        ALERT_ACCESS_EVERY_HOURS);
       var fb = syncTimetable_(batch);
       if (fb && !fb.skipped) synced = true;
       continue;
@@ -289,7 +311,7 @@ function syncTimetable_(batch) {
     Logger.log('Timetable ' + batch + ': ' + (res.skipped || 'synced'));
     return res;
   } catch (e) {
-    Logger.log('Timetable sync for ' + batch + ' failed (will retry in 30 minutes): ' + e);
+    Logger.log('Timetable sync for ' + batch + ' failed (will retry in ' + RUN_EVERY_MINUTES + ' minutes): ' + e);
     return null;
   }
 }
@@ -327,12 +349,24 @@ function getSecret_() {
   return secret;
 }
 
-/** Emails acad@ about a problem, at most once every ALERT_EVERY_HOURS per kind. */
-function alertOnce_(kind, subject, body) {
+/** Emails acad@ about a problem, at most once every `everyHours` (default ALERT_EVERY_HOURS)
+ *  per kind, until clearAlert_ is called for that kind. */
+function alertOnce_(kind, subject, body, everyHours) {
   var props = PropertiesService.getScriptProperties();
   var key = 'ALERT_' + kind;
   var last = Number(props.getProperty(key) || 0);
-  if (Date.now() - last < ALERT_EVERY_HOURS * 60 * 60 * 1000) return;
+  if (Date.now() - last < (everyHours || ALERT_EVERY_HOURS) * 60 * 60 * 1000) return;
   props.setProperty(key, String(Date.now()));
   MailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, body);
+}
+
+/** The problem behind an alert kind is gone: forget it, so the next occurrence emails straight
+ *  away. Sends one "resolved" email only if `subject` is given AND an alert had been sent.
+ *  Cheap when there is nothing to clear (one property read). */
+function clearAlert_(kind, subject, body) {
+  var props = PropertiesService.getScriptProperties();
+  var key = 'ALERT_' + kind;
+  if (props.getProperty(key) === null) return;
+  props.deleteProperty(key);
+  if (subject) MailApp.sendEmail(Session.getEffectiveUser().getEmail(), subject, body || subject);
 }

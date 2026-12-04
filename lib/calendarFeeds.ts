@@ -7,7 +7,7 @@
 // permission the student granted at portal sign-in (calendar.calendarlist), stored as a
 // refresh token in google_tokens:
 //
-//   - runAutoSubscribe()  in the background, every 5 minutes (called by the Apps Script),
+//   - runAutoSubscribe()  in the background, every 10 minutes (called by the Apps Script),
 //                         for every student whose sign-in included that permission
 //   - subscribeStudent()  right after a student signs in, and when they press
 //                         "Add my class calendars" on Home

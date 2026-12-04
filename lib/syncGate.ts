@@ -28,7 +28,7 @@ export type Gate = {
   reason: string;
 };
 
-type QuietRow = {
+export type QuietRow = {
   quiet_skip_enabled: boolean | null;
   quiet_full_check_hours: number | null;
   quiet_plan_fp: string | null;
@@ -41,38 +41,79 @@ type QuietRow = {
 const COLUMNS =
   'quiet_skip_enabled, quiet_full_check_hours, quiet_plan_fp, quiet_plan_at, quiet_feeds_fp, quiet_feeds_at, quiet_skipped_runs';
 
+type Fingerprint = { fingerprint: string | null; pending: number | null };
+
+const UNAVAILABLE: Gate = {
+  skip: false,
+  fingerprint: null,
+  reason: 'quiet check unavailable (run supabase/egress/step1_quiet_check.sql)'
+};
+
+// Pure decision for one gate from the already-read state — no I/O, so both gates can be
+// judged from a single read (see openPlanGate) and the rules can be unit-tested.
+export function evaluateGate(kind: GateKind, q: QuietRow, fp: Fingerprint, now = Date.now()): Gate {
+  const { fingerprint, pending } = fp;
+  if (!fingerprint) return { skip: false, fingerprint: null, reason: 'no fingerprint' };
+
+  const savedFp = kind === 'plan' ? q.quiet_plan_fp : q.quiet_feeds_fp;
+  const savedAt = kind === 'plan' ? q.quiet_plan_at : q.quiet_feeds_at;
+  const maxAgeMs = Math.max(1, q.quiet_full_check_hours ?? 3) * 60 * 60 * 1000;
+  const savedAtMs = savedAt ? Date.parse(savedAt) : NaN;
+
+  if (q.quiet_skip_enabled === false) return { skip: false, fingerprint, reason: 'skipping switched off' };
+  if ((pending ?? 0) > 0) return { skip: false, fingerprint, reason: `${pending} vanished class(es) in grace period` };
+  if (!savedFp || !Number.isFinite(savedAtMs)) return { skip: false, fingerprint, reason: 'no quiet run recorded yet' };
+  if (savedFp !== fingerprint) return { skip: false, fingerprint, reason: 'something changed' };
+  if (now - savedAtMs >= maxAgeMs) return { skip: false, fingerprint, reason: 'periodic full check' };
+  return { skip: true, fingerprint, reason: 'no changes since the last full check' };
+}
+
+async function readGateState(admin: SupabaseClient): Promise<{ q: QuietRow; fp: Fingerprint } | null> {
+  const [{ data: row, error: rowError }, { data: fp, error: fpError }] = await Promise.all([
+    admin.from('calendar_invite_settings').select(COLUMNS).eq('id', 1).maybeSingle(),
+    admin.rpc('calendar_sync_fingerprint')
+  ]);
+  if (rowError || fpError || !row || !fp) return null;
+  return { q: row as unknown as QuietRow, fp: fp as Fingerprint };
+}
+
+// Counter only, so you can see in Supabase that skipping is happening. Best-effort.
+async function countSkip(admin: SupabaseClient, q: QuietRow): Promise<void> {
+  await admin
+    .from('calendar_invite_settings')
+    .update({ quiet_skipped_runs: (q.quiet_skipped_runs ?? 0) + 1 })
+    .eq('id', 1);
+}
+
 export async function openGate(admin: SupabaseClient, kind: GateKind): Promise<Gate> {
   try {
-    const [{ data: row, error: rowError }, { data: fp, error: fpError }] = await Promise.all([
-      admin.from('calendar_invite_settings').select(COLUMNS).eq('id', 1).maybeSingle(),
-      admin.rpc('calendar_sync_fingerprint')
-    ]);
-    if (rowError || fpError || !row || !fp) {
-      return { skip: false, fingerprint: null, reason: 'quiet check unavailable (run supabase/egress/step1_quiet_check.sql)' };
-    }
-    const q = row as unknown as QuietRow;
-    const { fingerprint, pending } = fp as { fingerprint: string | null; pending: number | null };
-    if (!fingerprint) return { skip: false, fingerprint: null, reason: 'no fingerprint' };
-
-    const savedFp = kind === 'plan' ? q.quiet_plan_fp : q.quiet_feeds_fp;
-    const savedAt = kind === 'plan' ? q.quiet_plan_at : q.quiet_feeds_at;
-    const maxAgeMs = Math.max(1, q.quiet_full_check_hours ?? 3) * 60 * 60 * 1000;
-
-    if (q.quiet_skip_enabled === false) return { skip: false, fingerprint, reason: 'skipping switched off' };
-    if ((pending ?? 0) > 0) return { skip: false, fingerprint, reason: `${pending} vanished class(es) in grace period` };
-    if (!savedFp || !savedAt) return { skip: false, fingerprint, reason: 'no quiet run recorded yet' };
-    if (savedFp !== fingerprint) return { skip: false, fingerprint, reason: 'something changed' };
-    if (Date.now() - Date.parse(savedAt) >= maxAgeMs) return { skip: false, fingerprint, reason: 'periodic full check' };
-
-    // Counter only, so you can see in Supabase that skipping is happening. Best-effort.
-    await admin
-      .from('calendar_invite_settings')
-      .update({ quiet_skipped_runs: (q.quiet_skipped_runs ?? 0) + 1 })
-      .eq('id', 1);
-    return { skip: true, fingerprint, reason: 'no changes since the last full check' };
+    const state = await readGateState(admin);
+    if (!state) return UNAVAILABLE;
+    const gate = evaluateGate(kind, state.q, state.fp);
+    if (gate.skip) await countSkip(admin, state.q);
+    return gate;
   } catch (err: any) {
     console.warn('quiet check failed, running in full:', err?.message ?? err);
     return { skip: false, fingerprint: null, reason: 'quiet check failed' };
+  }
+}
+
+// The plan route's gate, plus whether the feeds pass (/api/calendar/feeds/subscribe) would
+// skip too — judged from the same single read. When both are quiet, the Apps Script makes
+// ONE portal call per run instead of two. `feedsQuiet` is only ever true when the plan run
+// is skipped: a plan run that does work can create section calendars, which the feeds pass
+// then has to add, so its answer can't be known in advance.
+export async function openPlanGate(admin: SupabaseClient): Promise<{ gate: Gate; feedsQuiet: boolean }> {
+  try {
+    const state = await readGateState(admin);
+    if (!state) return { gate: UNAVAILABLE, feedsQuiet: false };
+    const gate = evaluateGate('plan', state.q, state.fp);
+    if (!gate.skip) return { gate, feedsQuiet: false };
+    await countSkip(admin, state.q);
+    return { gate, feedsQuiet: evaluateGate('feeds', state.q, state.fp).skip };
+  } catch (err: any) {
+    console.warn('quiet check failed, running in full:', err?.message ?? err);
+    return { gate: { skip: false, fingerprint: null, reason: 'quiet check failed' }, feedsQuiet: false };
   }
 }
 

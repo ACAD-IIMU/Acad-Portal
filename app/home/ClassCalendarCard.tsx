@@ -7,7 +7,7 @@ import { LOGIN_SCOPES } from '@/lib/googleScopes';
 // Home card: "Class calendar & alerts".
 //
 // 1. Class calendars — ACAD's section calendars in the student's own Google Calendar.
-//    Usually added automatically (at sign-in, or in the background every 5 minutes); this
+//    Usually added automatically (at sign-in, or in the background every 10 minutes); this
 //    card shows that it worked, or gives a one-tap way to finish it.
 // 2. Class alerts — phone / laptop notifications when a class in the next 48 hours is
 //    added, moved, changes room or is cancelled. Needs one tap per device, because the
