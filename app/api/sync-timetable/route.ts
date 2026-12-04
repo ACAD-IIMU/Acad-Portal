@@ -33,7 +33,7 @@ const SKIP_UNCHANGED_TABLE = "timetable_sync_state";
 // Protects this endpoint from being hit by anyone but Vercel Cron / you manually.
 // Vercel Cron sends this header automatically; for manual testing, pass ?secret=... instead.
 //
-// Free-tier change (Nov 2026): cron-job.org is retired. The Apps Script inside acad@ (every 30
+// Free-tier change (Nov 2026): cron-job.org is retired. The Apps Script inside acad@ (every 10
 // min, apps-script/acad-calendar-sync.gs) now checks each timetable file's "last edited" time
 // in Google Drive itself — free, no Vercel involved — and calls this route only when a sheet
 // was actually edited. It authenticates with the secret it already holds, in a header

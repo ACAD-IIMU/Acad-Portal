@@ -20,7 +20,7 @@
 //     student of a changed class (this module only keeps calendars in step).
 //
 // Runs in the background of POST /api/calendar/invites/plan, which the Apps Script in acad@
-// calls at the START of every run (every 30 minutes) — so it never waits behind acad@'s own
+// calls at the START of every run (every 10 minutes) — so it never waits behind acad@'s own
 // invite changes. Each run works for up to ~3.5 minutes, ~40 students at a time, and picks up
 // where the last one stopped. Every student's finished writes are saved straight away, so
 // nothing is redone if a run is cut short.

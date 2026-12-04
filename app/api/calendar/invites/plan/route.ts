@@ -3,9 +3,9 @@ import { getDeadline, waitUntil } from '@vercel/functions';
 import { createAdminClient } from '@/lib/supabase/server';
 import { buildPlan, type BatchDataCache } from '@/lib/calendarInvites';
 import { runPersonalSync } from '@/lib/personalCalendar';
-import { openGate, closeGate } from '@/lib/syncGate';
+import { openPlanGate, closeGate } from '@/lib/syncGate';
 
-// Asked by the Apps Script inside acad@iimu.ac.in every 5 minutes:
+// Asked by the Apps Script inside acad@iimu.ac.in every 10 minutes (RUN_EVERY_MINUTES there):
 // "what should I create, change or remove on the calendars?"
 //
 //   POST  → the real plan (Apps Script). Records that a run happened. Right after answering,
@@ -25,7 +25,8 @@ export const dynamic = 'force-dynamic';
 export const maxDuration = 300;
 
 // Direct mode stops writing after this long, so it is always finished well before acad@'s
-// next run (every 5 minutes) asks for a new plan — two runs never overlap.
+// next run asks for a new plan — two runs never overlap. Must stay below the Apps Script's
+// RUN_EVERY_MINUTES (10 min = 600 s); 210 s also kept it safe back when that was 5.
 const DIRECT_WRITE_MS = 210_000;
 
 function isAuthorized(req: Request): boolean {
@@ -44,10 +45,11 @@ export async function POST(req: Request) {
 
     // Egress fix: nothing changed since the last run that found nothing to do → answer
     // "nothing to do" without downloading the batch (see lib/syncGate.ts).
-    const gate = await openGate(admin, 'plan');
+    const { gate, feedsQuiet } = await openPlanGate(admin);
     if (gate.skip) {
       await admin.from('calendar_invite_settings').update({ last_plan_at: new Date().toISOString() }).eq('id', 1);
-      return NextResponse.json({ paused: false, held: false, reason: null, totalOps: 0, ops: [], stats: {}, skipped: gate.reason });
+      // feedsQuiet: the Apps Script can skip its /api/calendar/feeds/subscribe call this run.
+      return NextResponse.json({ paused: false, held: false, reason: null, totalOps: 0, ops: [], stats: {}, skipped: gate.reason, feedsQuiet });
     }
 
     const batchCache: BatchDataCache = new Map();
@@ -106,7 +108,7 @@ async function directInBackground(
   batchCache: BatchDataCache
 ) {
   const end = getDeadline()?.getTime() ?? started + maxDuration * 1000;
-  // Leave time to save and finish cleanly, and never run into the next 5-minute run.
+  // Leave time to save and finish cleanly, and never run into the next run.
   const budget = Math.min(end - Date.now() - 20_000, started + DIRECT_WRITE_MS - Date.now());
   if (budget < 5_000) {
     await closeGate(admin, 'plan', null, 'direct mode had no time this run');

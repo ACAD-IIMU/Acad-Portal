@@ -70,8 +70,8 @@ export const config = {
   // login redirect too.
   //
   // CPU fix (Nov 2026): the three machine-only routes are excluded too, so middleware doesn't
-  // even start for them. They are called every 30–60 minutes by cron-job.org / Vercel Cron /
-  // acad@'s Apps Script, never with a student login, and each checks its own secret
+  // even start for them. They are called by Vercel Cron and acad@'s Apps Script (every
+  // 10 minutes), never with a student login, and each checks its own secret
   // (SYNC_SECRET / CRON_SECRET / CALENDAR_SYNC_SECRET) — running the Supabase login check on
   // them only cost Active CPU. They also stay in isPublicPath below as a second safety net.
   matcher: [
