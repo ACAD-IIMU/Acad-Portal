@@ -5,6 +5,7 @@ import Reminders from './Reminders';
 import QuickLinks from './QuickLinks';
 import ClassCalendarCard from './ClassCalendarCard';
 import MonthView from './MonthView';
+import WrappedBanner from './WrappedBanner';
 import { TERM_5 } from '@/lib/term5';
 import { TERM_2 } from '@/lib/term2';
 
@@ -52,7 +53,7 @@ export default async function HomePage() {
   // results; RLS still scopes every one of them to the signed-in student.
 
   // Round 1 — nothing here depends on who the student is beyond RLS.
-  const [{ data: student }, { data: todaysSessions }, { data: personalReminders }, { data: srAnnouncements }] =
+  const [{ data: student }, { data: todaysSessions }, { data: personalReminders }, { data: srAnnouncements }, { data: wrapped }] =
     await Promise.all([
       supabase.from('students').select('*').single(),
       supabase
@@ -74,7 +75,11 @@ export default async function HomePage() {
         .select('id, title, target_at, subjects(name), sections(section_label)')
         .eq('type', 'sr_announcement')
         .gte('target_at', now.toISOString())
-        .order('target_at')
+        .order('target_at'),
+      // MBA Wrapped: RLS returns this student's own row or nothing. Having a row is what
+      // shows the banner (supabase/wrapped/step1_table.sql). If the table doesn't exist
+      // yet, this just comes back empty and Home looks as before.
+      supabase.from('wrapped').select('reg_no').limit(1).maybeSingle()
     ]);
 
   // Which cohort is this student in RIGHT NOW — resolves which of the two current-term
@@ -189,6 +194,8 @@ export default async function HomePage() {
           />
         </div>
       </div>
+
+      {wrapped && <WrappedBanner firstName={student?.full_name?.split(' ')[0] ?? 'Hey'} />}
 
       <div className="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-5">
         <TodaysClasses
