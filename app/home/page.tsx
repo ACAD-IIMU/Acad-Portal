@@ -8,6 +8,7 @@ import MonthView from './MonthView';
 import WrappedBanner from './WrappedBanner';
 import { TERM_5 } from '@/lib/term5';
 import { TERM_2 } from '@/lib/term2';
+import { TERM_6 } from '@/lib/term6';
 
 // This page is per-student personalized (enrollments, own sessions, own events) — it must
 // never be statically cached or served stale to a different logged-in user.
@@ -28,7 +29,7 @@ import UserMenu from '@/components/UserMenu';
 // 3 Jan 2026 isn't a valid reading. If that's wrong, this is the one line to fix.
 const FALLBACK_TERM_RANGES: Record<'MBA1' | 'MBA2', { start: string; end: string }> = {
   MBA1: { start: '2026-10-11', end: '2027-01-03' },
-  MBA2: { start: '2026-06-07', end: '2026-08-28' },
+  MBA2: { start: '2026-09-20', end: '2027-03-06' }, // Term V start (approx.) to Term VI end
 };
 
 export default async function HomePage() {
@@ -86,8 +87,13 @@ export default async function HomePage() {
   // constants applies. `cohort` is the rotating 'MBA1'/'MBA2' label (flips once a year);
   // `batch_label` is the stable 'MBA 2026-28' one, already a column on `students`.
   // Defaults to TERM_5/MBA2 behavior for anyone not explicitly MBA1.
+  //
+  // A batch can show more than one term at once. MBA2 sees Term V AND Term VI from Dec 2026:
+  // Term V's last classes and exams run to 19 Dec, and students want Term VI (from 20 Dec) on
+  // the calendar now to plan for it. Once Term V is over, drop TERM_5 here (and in the
+  // mba2 entry of app/api/sync-timetable/route.ts).
   const isMba1 = student?.cohort === 'MBA1';
-  const studentTerm = isMba1 ? TERM_2 : TERM_5;
+  const studentTerms = isMba1 ? [TERM_2] : [TERM_5, TERM_6];
   const studentBatchLabel = student?.batch_label;
 
   // Round 2 — needs the student's id / term / batch.
@@ -100,7 +106,7 @@ export default async function HomePage() {
       supabase
         .from('sessions')
         .select('session_date')
-        .eq('term', studentTerm)
+        .in('term', studentTerms)
         .eq('batch_label', studentBatchLabel)
         .order('session_date', { ascending: true })
         .limit(1)
@@ -108,7 +114,7 @@ export default async function HomePage() {
       supabase
         .from('sessions')
         .select('session_date')
-        .eq('term', studentTerm)
+        .in('term', studentTerms)
         .eq('batch_label', studentBatchLabel)
         .order('session_date', { ascending: false })
         .limit(1)
@@ -118,7 +124,7 @@ export default async function HomePage() {
       supabase
         .from('important_events')
         .select('*, subjects(name)')
-        .eq('term', studentTerm)
+        .in('term', studentTerms)
         .eq('batch_label', studentBatchLabel)
         .order('event_date'),
       // This student's own enrolled subjects for their own current term — populates the
@@ -127,7 +133,7 @@ export default async function HomePage() {
         .from('enrollments')
         .select('subject_id, subjects(name)')
         .eq('student_id', student?.id ?? '')
-        .eq('term', studentTerm)
+        .in('term', studentTerms)
     ]);
   const isSr = (srCount ?? 0) > 0;
 
@@ -219,7 +225,7 @@ export default async function HomePage() {
 
       <MonthView
         sessions={termSessions ?? []}
-        termLabel={studentTerm}
+        termLabel={studentTerms.join(' · ')}
         termStart={TERM_START}
         termEnd={TERM_END}
         importantEvents={allTermEvents ?? []}
