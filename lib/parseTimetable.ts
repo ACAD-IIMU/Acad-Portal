@@ -346,14 +346,35 @@ function applyKnownRoomOverride(subjectCode: string, sessionNumber: number, room
  * line like "(CR-8B-18)" doesn't start with "{code} - S{n}", so it's still joined. */
 const NEW_ENTRY_LINE_BREAK = /\n(?=\s*[A-Za-z][A-Za-z0-9&]*\s*(?:\([A-Z]\)\s*(?:&\s*\([A-Z]\)\s*)?)?-\s*S\d)/;
 
+/** An exam notice that names more than one subject with "/" — real Term VI data:
+ * "ERPS / FTM End Term Exam => 2.30 pm". Splitting it on "/" like a class cell left a bare
+ * "ERPS" with no exam text, so only FTM's exam was ever created. A piece like this (an exam
+ * keyword and no "- Sn" class marker) is kept whole; parseEvents.ts splits its subjects. */
+const EXAM_NOTICE_RE = /\b(?:End|Mid)[\s-]*Term\b|\bQuiz\b/i;
+const CLASS_MARKER_RE = /-\s*S\d/;
+
+function splitOnSlash(piece: string): string[] {
+  if (EXAM_NOTICE_RE.test(piece) && !CLASS_MARKER_RE.test(piece)) return [piece];
+  return piece.split("/");
+}
+
 function splitCellEntries(cellText: string): string[] {
   return cellText
     .split(/\n\s*\n/)
     .flatMap((piece) => piece.split(NEW_ENTRY_LINE_BREAK))
-    .flatMap((piece) => piece.split("/"))
+    .flatMap(splitOnSlash)
     .map((s) => s.replace(/\s+/g, " ").trim())
     .filter((s) => s.length > 0);
 }
+
+/** The end of Term VI's sheet lists its last exams as bare subject codes under a key cell,
+ * real data (F78, 2 Mar 2027): "<= End Term Exam, 9.30 am\n End Term Exam, 2.30 pm =>",
+ * with "M&S" to its left and "GTA (A) & (B)" to its right, and "DPM" / "BSBAS" the same
+ * way on the next row. Those bare codes matched nothing, so the exams were never created.
+ * From the row holding this key on, a bare code left of the key column is an end-term exam
+ * at the first time, and one right of it at the second. "TBD" stays unmapped. */
+const EXAM_KEY_RE = /<=\s*End[\s-]*Term\s*Exams?\s*,?\s*(\d{1,2}[.:]\d{2}\s*[ap]m)[\s\S]*?End[\s-]*Term\s*Exams?\s*,?\s*(\d{1,2}[.:]\d{2}\s*[ap]m)\s*=>/i;
+const BARE_CODE_RE = /^[A-Za-z][A-Za-z0-9&:.]*(?:\s*\([A-Z]\))?(?:\s*&\s*(?:\([A-Z]\)|[A-Za-z][A-Za-z0-9&:.]*))*$/;
 
 function parseTimeRangeLabel(headerText: string): { startTime: string; endTime: string } | null {
   // e.g. "Session 1    9.00-10.30 am" -> extract "9.00-10.30 am"
@@ -456,6 +477,8 @@ export async function parseTimetableWorkbook(buffer: Buffer, targetTerm: string)
   // Carries the last resolved date across "continuation" rows — see below. Distinct from
   // the month/year above: that tracks the month, this tracks the actual resolved date.
   let lastSessionDate: string | null = null;
+  // Set once a row holds the end-of-sheet exam key (see EXAM_KEY_RE).
+  let examKey: { col: number; leftTime: string; rightTime: string } | null = null;
 
   for (let row = headerRow + 1; row <= range.e.r; row++) {
     const monthCell = ws[XLSX.utils.encode_cell({ r: row, c: 0 })];
@@ -521,11 +544,24 @@ export async function parseTimetableWorkbook(buffer: Buffer, targetTerm: string)
     }
 
     for (let col = 3; col <= 8; col++) {
+      const keyCell = ws[XLSX.utils.encode_cell({ r: row, c: col })];
+      const keyMatch = keyCell?.v ? keyCell.v.toString().match(EXAM_KEY_RE) : null;
+      if (keyMatch) examKey = { col, leftTime: keyMatch[1], rightTime: keyMatch[2] };
+    }
+
+    for (let col = 3; col <= 8; col++) {
       const cellAddr = XLSX.utils.encode_cell({ r: row, c: col });
       const cell = ws[cellAddr];
       if (!cell?.v) continue;
       const slot = slots[col - 3];
-      const rawCellText = cell.v.toString();
+      let rawCellText = cell.v.toString();
+      if (examKey) {
+        if (EXAM_KEY_RE.test(rawCellText)) continue; // the key itself is not an event
+        const bare = rawCellText.replace(/\s+/g, " ").trim();
+        if (col !== examKey.col && BARE_CODE_RE.test(bare) && !/^TBD$/i.test(bare)) {
+          rawCellText = `${bare} End Term Exam => ${col < examKey.col ? examKey.leftTime : examKey.rightTime}`;
+        }
+      }
 
       const strikeInfo: CellStrikeInfo | undefined = strikeMap.get(cellAddr);
       let cellText: string;
