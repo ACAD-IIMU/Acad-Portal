@@ -1,6 +1,7 @@
 import { calendarForRefreshToken, type calendar_v3 } from '@/lib/googleClients';
 import { createAdminClient } from '@/lib/supabase/server';
 import { TERM_5 } from '@/lib/term5';
+import { TERM_6 } from '@/lib/term6';
 import { TERM_2 } from '@/lib/term2';
 
 type SessionToPush = {
@@ -229,7 +230,8 @@ export async function pushScheduleToCalendar(studentId: string): Promise<PushRes
     .eq('id', studentId)
     .maybeSingle();
   const isMba1 = studentRow?.cohort === 'MBA1';
-  const term = isMba1 ? TERM_2 : TERM_5;
+  // MBA2 carries Term V and Term VI together until Term V is over (same lists as BATCH_TERMS).
+  const terms = isMba1 ? [TERM_2] : [TERM_5, TERM_6];
   const batchLabel = studentRow?.batch_label;
 
   const { data: tokenRow } = await admin
@@ -262,7 +264,7 @@ export async function pushScheduleToCalendar(studentId: string): Promise<PushRes
     .from('enrollments')
     .select('subject_id, section_id')
     .eq('student_id', studentId)
-    .eq('term', term);
+    .in('term', terms);
 
   if (!enrollments || enrollments.length === 0) {
     return { sessionsPushed: 0, sessionsTotal: 0, eventsPushed: 0, eventsTotal: 0, timedOut: false };
@@ -275,7 +277,7 @@ export async function pushScheduleToCalendar(studentId: string): Promise<PushRes
   const { data: allTermSessions } = await admin
     .from('sessions')
     .select('id, session_date, start_time, end_time, room, subject_id, section_id, subjects(name)')
-    .eq('term', term)
+    .in('term', terms)
     .eq('batch_label', batchLabel);
 
   const sessions = (allTermSessions ?? []).filter((s) =>
@@ -317,7 +319,7 @@ export async function pushScheduleToCalendar(studentId: string): Promise<PushRes
   const { data: allTermEvents } = await admin
     .from('important_events')
     .select('id, event_date, type, label, subject_id, location')
-    .eq('term', term)
+    .in('term', terms)
     .eq('batch_label', batchLabel);
 
   const eventsToPush = (allTermEvents ?? []).filter(
