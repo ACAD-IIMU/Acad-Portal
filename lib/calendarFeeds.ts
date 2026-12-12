@@ -161,7 +161,7 @@ async function addCalendars(
 // Home a little longer. The background pass (runAutoSubscribe) always loads it fresh.
 const BATCH_MODEL_TTL_MS = 10 * 60 * 1000;
 type BatchModel = {
-  term: string;
+  terms: string[];
   model: ReturnType<typeof buildFeeds>;
   feedRow: Map<string, { key: string; title: string; calendar_id: string | null }>;
 };
@@ -171,9 +171,9 @@ async function loadBatchModel(admin: SupabaseClient, batchLabel: string): Promis
   const data = await loadBatchData(admin, batchLabel, { withTimetable: false });
   const model = buildFeeds(data);
   const rows = await fetchAll<{ key: string; title: string; calendar_id: string | null }>((from, to) =>
-    admin.from('calendar_feeds').select('key, title, calendar_id').eq('batch_label', batchLabel).eq('term', data.term).range(from, to)
+    admin.from('calendar_feeds').select('key, title, calendar_id').eq('batch_label', batchLabel).in('term', data.terms).range(from, to)
   );
-  return { term: data.term, model, feedRow: new Map(rows.map((r) => [r.key, r])) };
+  return { terms: data.terms, model, feedRow: new Map(rows.map((r) => [r.key, r])) };
 }
 
 function cachedBatchModel(admin: SupabaseClient, batchLabel: string): Promise<BatchModel> {
@@ -189,7 +189,7 @@ function cachedBatchModel(admin: SupabaseClient, batchLabel: string): Promise<Ba
 // With onlyStudentId: subscriptions are read for that one student only (always fresh), and
 // the batch-wide part comes from the short cache above.
 async function batchFeedState(admin: SupabaseClient, batchLabel: string, onlyStudentId?: string) {
-  const { term, model, feedRow } = onlyStudentId
+  const { terms, model, feedRow } = onlyStudentId
     ? await cachedBatchModel(admin, batchLabel)
     : await loadBatchModel(admin, batchLabel);
   const subs = await fetchAll<{ student_id: string; feed_key: string }>((from, to) => {
@@ -197,7 +197,7 @@ async function batchFeedState(admin: SupabaseClient, batchLabel: string, onlyStu
       .from('calendar_feed_subscriptions')
       .select('student_id, feed_key, calendar_feeds!inner(batch_label, term)')
       .eq('calendar_feeds.batch_label', batchLabel)
-      .eq('calendar_feeds.term', term);
+      .in('calendar_feeds.term', terms);
     if (onlyStudentId) q = q.eq('student_id', onlyStudentId);
     return q.range(from, to);
   });

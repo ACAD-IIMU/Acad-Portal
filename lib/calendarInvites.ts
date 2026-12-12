@@ -47,14 +47,23 @@
 import { createHash } from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { TERM_5 } from '@/lib/term5';
+import { TERM_6 } from '@/lib/term6';
 import { TERM_2 } from '@/lib/term2';
 
 // ---------- configuration ----------
 
-// Which term each batch is currently in — same source of truth as sync-timetable.
-export const BATCH_TERMS: Record<string, string> = {
-  'MBA 2025-27': TERM_5,
-  'MBA 2026-28': TERM_2
+// Which terms each batch's calendars carry — same lists as sync-timetable's BATCH_CONFIGS.
+// A batch can carry more than one term at once: from Dec 2026 MBA2 carries Term V (its last
+// classes and end-term exams, to 15 Dec) AND Term VI (from 20 Dec), so Term VI reaches
+// students' calendars early without touching Term V. Oldest term first, newest last.
+//
+// Every calendar key includes the term of the class itself (not the newest term), so adding
+// a term never changes the keys of the classes already on calendars. Once a term is over,
+// drop it from the front of its list: its classes are all in the past by then, and past
+// classes are never touched.
+export const BATCH_TERMS: Record<string, string[]> = {
+  'MBA 2025-27': [TERM_5, TERM_6],
+  'MBA 2026-28': [TERM_2]
 };
 
 // How classes are grouped into section calendars, per batch.
@@ -309,6 +318,7 @@ const sortedJoin = (ids: Iterable<string>) => [...ids].sort().join(',');
 // ---------- loading one batch ----------
 
 type SessionRow = {
+  term: string;
   subject_id: string;
   section_id: string | null;
   session_number: number | null;
@@ -320,6 +330,7 @@ type SessionRow = {
 };
 
 type ImportantEventRow = {
+  term: string;
   event_date: string;
   type: string;
   label: string;
@@ -329,10 +340,12 @@ type ImportantEventRow = {
 
 export type BatchData = {
   batchLabel: string;
-  term: string;
+  term: string; // the newest of `terms` — used for labels and stats only, never for keys
+  terms: string[];
+  subjectTerm: Map<string, string>; // subject id → the term that subject belongs to
   emailById: Map<string, string>;
   idByEmail: Map<string, string>;
-  enrollments: { student_id: string; subject_id: string; section_id: string | null }[];
+  enrollments: { student_id: string; subject_id: string; section_id: string | null; term: string }[];
   subjectName: Map<string, string>;
   sectionLabel: Map<string, string | null>;
   sessions: SessionRow[];
@@ -344,8 +357,9 @@ export async function loadBatchData(
   batchLabel: string,
   options: { withTimetable: boolean }
 ): Promise<BatchData> {
-  const term = BATCH_TERMS[batchLabel];
-  if (!term) throw new Error(`No term configured for batch "${batchLabel}" in BATCH_TERMS`);
+  const terms = BATCH_TERMS[batchLabel];
+  if (!terms?.length) throw new Error(`No term configured for batch "${batchLabel}" in BATCH_TERMS`);
+  const term = terms[terms.length - 1];
   const today = istToday();
 
   const students = await fetchAll<{ id: string; email: string }>((from, to) =>
@@ -355,18 +369,18 @@ export async function loadBatchData(
   const emailById = new Map(usable.map((s) => [s.id, s.email.toLowerCase()]));
   const idByEmail = new Map(usable.map((s) => [s.email.toLowerCase(), s.id]));
 
-  const allEnrollments = await fetchAll<{ student_id: string; subject_id: string; section_id: string | null }>(
+  const allEnrollments = await fetchAll<{ student_id: string; subject_id: string; section_id: string | null; term: string }>(
     (from, to) =>
-      admin.from('enrollments').select('student_id, subject_id, section_id').eq('term', term).range(from, to)
+      admin.from('enrollments').select('student_id, subject_id, section_id, term').in('term', terms).range(from, to)
   );
   // Another batch can use the same term label — keep only this batch's students.
   const enrollments = allEnrollments.filter((e) => emailById.has(e.student_id));
 
-  const subjects = await fetchAll<{ id: string; name: string }>((from, to) =>
-    admin.from('subjects').select('id, name').eq('term', term).eq('batch_label', batchLabel).range(from, to)
+  const subjects = await fetchAll<{ id: string; name: string; term: string }>((from, to) =>
+    admin.from('subjects').select('id, name, term').in('term', terms).eq('batch_label', batchLabel).range(from, to)
   );
   const sections = await fetchAll<{ id: string; section_label: string | null }>((from, to) =>
-    admin.from('sections').select('id, section_label').eq('term', term).eq('batch_label', batchLabel).range(from, to)
+    admin.from('sections').select('id, section_label').in('term', terms).eq('batch_label', batchLabel).range(from, to)
   );
 
   let sessions: SessionRow[] = [];
@@ -375,8 +389,8 @@ export async function loadBatchData(
     sessions = await fetchAll<SessionRow>((from, to) =>
       admin
         .from('sessions')
-        .select('subject_id, section_id, session_number, session_label, session_date, start_time, end_time, room')
-        .eq('term', term)
+        .select('term, subject_id, section_id, session_number, session_label, session_date, start_time, end_time, room')
+        .in('term', terms)
         .eq('batch_label', batchLabel)
         .gte('session_date', today)
         .range(from, to)
@@ -384,8 +398,8 @@ export async function loadBatchData(
     importantEvents = await fetchAll<ImportantEventRow>((from, to) =>
       admin
         .from('important_events')
-        .select('event_date, type, label, subject_id, location')
-        .eq('term', term)
+        .select('term, event_date, type, label, subject_id, location')
+        .in('term', terms)
         .eq('batch_label', batchLabel)
         .gte('event_date', today)
         .range(from, to)
@@ -395,6 +409,8 @@ export async function loadBatchData(
   return {
     batchLabel,
     term,
+    terms,
+    subjectTerm: new Map(subjects.map((s) => [s.id, s.term])),
     emailById,
     idByEmail,
     enrollments,
@@ -421,26 +437,33 @@ export type Feed = {
 
 export type FeedModel = {
   grouping: 'section' | 'class';
-  batchFeedKey: string;
+  batchFeedKey: string; // the newest term's batch calendar
+  batchFeedKeyFor: (term: string) => string; // each term has its own batch calendar
   feeds: Map<string, Feed>;
   feedFor: (subjectId: string, sectionId: string | null) => string;
   studentFeeds: Map<string, Set<string>>; // student id → feed keys they need
 };
 
 export function buildFeeds(data: BatchData): FeedModel {
-  const { batchLabel, term } = data;
-  const keyOf = (...parts: string[]) => `feed:${sha1([batchLabel, term, ...parts].join('|'))}`;
-  const batchFeedKey = keyOf('batch');
+  const { batchLabel } = data;
+  // Keys carry the term of the subject itself, so a calendar keeps its key when a second
+  // term is added to the batch (see BATCH_TERMS).
+  const keyOf = (term: string, ...parts: string[]) => `feed:${sha1([batchLabel, term, ...parts].join('|'))}`;
+  const batchFeedKeyFor = (term: string) => keyOf(term, 'batch');
+  const batchFeedKey = batchFeedKeyFor(data.term);
+  const termOfSubject = (subjectId: string) => data.subjectTerm.get(subjectId) ?? data.term;
 
-  const enrolled = new Set<string>();
+  const enrolledByTerm = new Map<string, Set<string>>();
   const bySubjectSection = new Map<string, Set<string>>();
   for (const e of data.enrollments) {
-    enrolled.add(e.student_id);
+    const t = e.term;
+    if (!enrolledByTerm.has(t)) enrolledByTerm.set(t, new Set());
+    enrolledByTerm.get(t)!.add(e.student_id);
     const k = `${e.subject_id}::${e.section_id ?? 'null'}`;
     if (!bySubjectSection.has(k)) bySubjectSection.set(k, new Set());
     bySubjectSection.get(k)!.add(e.student_id);
   }
-  const allEnrolled = sortedJoin(enrolled);
+  const allEnrolledIn = new Map([...enrolledByTerm].map(([t, ids]) => [t, sortedJoin(ids)]));
 
   // 'section' grouping is only correct if, for every section letter, every subject's
   // section with that letter has exactly the same students. Checked every run.
@@ -449,12 +472,13 @@ export function buildFeeds(data: BatchData): FeedModel {
     const membersByLabel = new Map<string, string>();
     let ok = true;
     for (const [k, members] of bySubjectSection) {
-      const sectionId = k.split('::')[1];
+      const [subjectId, sectionId] = k.split('::');
       const label = sectionId === 'null' ? null : data.sectionLabel.get(sectionId) ?? null;
       if (!label) continue;
       const joined = sortedJoin(members);
-      const seen = membersByLabel.get(label);
-      if (seen === undefined) membersByLabel.set(label, joined);
+      const labelKey = `${termOfSubject(subjectId)}|${label}`; // the same letter in another term is another group
+      const seen = membersByLabel.get(labelKey);
+      if (seen === undefined) membersByLabel.set(labelKey, joined);
       else if (seen !== joined) {
         ok = false;
         break;
@@ -471,17 +495,18 @@ export function buildFeeds(data: BatchData): FeedModel {
     if (cached) return cached;
     const label = sectionId ? data.sectionLabel.get(sectionId) ?? null : null;
     const subject = data.subjectName.get(subjectId) ?? 'Class';
+    const term = termOfSubject(subjectId);
     let key: string;
     if (grouping === 'section' && sectionId && label) {
-      key = keyOf('section', label);
+      key = keyOf(term, 'section', label);
       if (!meta.has(key)) {
         meta.set(key, { key, batchLabel, term, kind: 'section', subjectId: null, sectionId: null, sectionLabel: label,
           title: `ACAD · Section ${label} (${term})` });
       }
-    } else if (!sectionId && sortedJoin(bySubjectSection.get(memoKey) ?? []) === allEnrolled) {
-      key = batchFeedKey; // an unsectioned subject the whole batch takes
+    } else if (!sectionId && sortedJoin(bySubjectSection.get(memoKey) ?? []) === allEnrolledIn.get(term)) {
+      key = batchFeedKeyFor(term); // an unsectioned subject the whole batch takes
     } else {
-      key = keyOf('class', subjectId, sectionId ?? 'null');
+      key = keyOf(term, 'class', subjectId, sectionId ?? 'null');
       if (!meta.has(key)) {
         meta.set(key, { key, batchLabel, term, kind: 'class', subjectId, sectionId, sectionLabel: label,
           title: `ACAD · ${subject}${label ? ` · Sec ${label}` : ''} (${term})` });
@@ -491,8 +516,11 @@ export function buildFeeds(data: BatchData): FeedModel {
     return key;
   };
 
-  meta.set(batchFeedKey, { key: batchFeedKey, batchLabel, term, kind: 'batch', subjectId: null, sectionId: null,
-    sectionLabel: null, title: `ACAD · Batch events (${term})` });
+  for (const term of data.terms) {
+    const key = batchFeedKeyFor(term);
+    meta.set(key, { key, batchLabel, term, kind: 'batch', subjectId: null, sectionId: null,
+      sectionLabel: null, title: `ACAD · Batch events (${term})` });
+  }
 
   const feeds = new Map<string, Feed>();
   const studentFeeds = new Map<string, Set<string>>();
@@ -502,10 +530,10 @@ export function buildFeeds(data: BatchData): FeedModel {
     if (!studentFeeds.has(studentId)) studentFeeds.set(studentId, new Set());
     studentFeeds.get(studentId)!.add(feedKey);
   };
-  for (const studentId of enrolled) addMember(batchFeedKey, studentId);
+  for (const [term, ids] of enrolledByTerm) for (const studentId of ids) addMember(batchFeedKeyFor(term), studentId);
   for (const e of data.enrollments) addMember(feedFor(e.subject_id, e.section_id), e.student_id);
 
-  return { grouping, batchFeedKey, feeds, feedFor, studentFeeds };
+  return { grouping, batchFeedKey, batchFeedKeyFor, feeds, feedFor, studentFeeds };
 }
 
 // ---------- what a class / event looks like on the calendar ----------
@@ -571,17 +599,19 @@ function eventTiming(e: ImportantEventRow): { summary: string; timing: Timing } 
 
 // Everything on the timetable from today on, once, with who it is for.
 export function buildClassEntries(data: BatchData, model: FeedModel): { entries: ClassEntry[]; classesWithNoStudents: number } {
-  const { batchLabel, term } = data;
+  const { batchLabel } = data;
   const now = Date.now();
   const entries: ClassEntry[] = [];
   let classesWithNoStudents = 0;
 
   const emailsBySubjectSection = new Map<string, string[]>();
   const enrollmentsBySubject = new Map<string, { student_id: string; section_id: string | null }[]>();
-  const enrolledEmails = new Set<string>();
+  const enrolledEmailsByTerm = new Map<string, Set<string>>(); // batch-wide events go to that term's students
   for (const e of data.enrollments) {
     const email = data.emailById.get(e.student_id)!;
-    enrolledEmails.add(email);
+    const t = e.term;
+    if (!enrolledEmailsByTerm.has(t)) enrolledEmailsByTerm.set(t, new Set());
+    enrolledEmailsByTerm.get(t)!.add(email);
     const k = `${e.subject_id}::${e.section_id ?? 'null'}`;
     if (!emailsBySubjectSection.has(k)) emailsBySubjectSection.set(k, []);
     emailsBySubjectSection.get(k)!.push(email);
@@ -603,7 +633,7 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
       s.session_number !== null && s.session_number !== undefined
         ? `n${s.session_number}`
         : `l${s.session_label ?? ''}|${s.session_date}|${normTime(s.start_time)}`;
-    const origin = `sess:${sha1(`${batchLabel}|${term}|${s.subject_id}|${s.section_id ?? 'null'}|${identity}`)}`;
+    const origin = `sess:${sha1(`${batchLabel}|${s.term}|${s.subject_id}|${s.section_id ?? 'null'}|${identity}`)}`;
 
     const name = data.subjectName.get(s.subject_id) ?? 'Class';
     const suffix = s.session_label
@@ -634,8 +664,8 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
       emails = ens.map((en) => data.emailById.get(en.student_id)!);
       feedKeys = [...new Set(ens.map((en) => model.feedFor(e.subject_id!, en.section_id)))];
     } else {
-      emails = [...enrolledEmails];
-      feedKeys = [model.batchFeedKey];
+      emails = [...(enrolledEmailsByTerm.get(e.term) ?? [])];
+      feedKeys = [model.batchFeedKeyFor(e.term)];
     }
     if (emails.length === 0) {
       classesWithNoStudents++;
@@ -645,7 +675,7 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
     const { summary, timing } = eventTiming(e);
     if (Date.parse(timing.endAt) <= now) continue;
     entries.push({
-      origin: `evt:${sha1(`${batchLabel}|${term}|${e.event_date}|${e.type}|${e.label}|${e.subject_id ?? 'null'}`)}`,
+      origin: `evt:${sha1(`${batchLabel}|${e.term}|${e.event_date}|${e.type}|${e.label}|${e.subject_id ?? 'null'}`)}`,
       summary,
       descriptionLines: e.location ? [`Venue: ${e.location}`] : [],
       location: e.location,
@@ -1003,7 +1033,7 @@ export async function buildPlan(
     const data = await loadBatchDataShared(admin, batchLabel, options.batchCache);
     const model = buildFeeds(data);
     const { entries, classesWithNoStudents } = buildClassEntries(data, model);
-    const s = emptyStats(data.term, model.grouping);
+    const s = emptyStats(data.terms.join(' + '), model.grouping);
     s.classesWithNoStudents = classesWithNoStudents;
 
     const ledger = await fetchAll<LedgerRow>((from, to) =>
@@ -1024,7 +1054,7 @@ export async function buildPlan(
     const moved = new Set<string>(); // student ids fully on section calendars
     if (feedsOn) {
       const existing = await fetchAll<{ key: string; calendar_id: string | null; filled_at: string | null }>((from, to) =>
-        admin.from('calendar_feeds').select('key, calendar_id, filled_at').eq('batch_label', batchLabel).eq('term', data.term).range(from, to)
+        admin.from('calendar_feeds').select('key, calendar_id, filled_at').eq('batch_label', batchLabel).in('term', data.terms).range(from, to)
       );
       const calendarIdByFeed = new Map(
         existing.filter((r) => r.calendar_id).map((r) => [r.key, r.calendar_id as string])
@@ -1204,7 +1234,7 @@ export async function buildPlan(
           .from('calendar_feed_subscriptions')
           .select('student_id, feed_key, calendar_feeds!inner(batch_label, term)')
           .eq('calendar_feeds.batch_label', batchLabel)
-          .eq('calendar_feeds.term', data.term)
+          .in('calendar_feeds.term', data.terms)
           .range(from, to)
       );
       const subscribed = new Map<string, Set<string>>();

@@ -165,8 +165,14 @@ header, so no secret is in a URL.
   `/api/sync-timetable?batch=mba2&force=1&secret=SYNC_SECRET_VALUE`.
 
 ## Each new term
-Update the term constant (`lib/term5.ts` / `lib/term2.ts`). New-term section calendars are
-created and students subscribed automatically; nothing in the past is touched.
+Add the new term to the batch's list in `BATCH_TERMS` (`lib/calendarInvites.ts`), next to
+the old one, as soon as the new term's timetable is in the portal, e.g.
+`'MBA 2025-27': [TERM_5, TERM_6]`. Both terms then sync side by side: the old term's last
+classes and exams stay exactly as they are (every key includes the class's own term), and
+the new term's classes are added well before it starts, so nobody gets "changed within 48
+hours" alerts. Once the old term's last exam is over, drop it from the front of the list.
+New-term section calendars are created and students subscribed automatically; nothing in
+the past is touched.
 
 ## Day-to-day
 
