@@ -11,7 +11,23 @@ export interface ParsedEvent {
 // Stage 1: bare keyword positions only — code, number, and time are all resolved
 // afterward via explicit position-tracking (see below), not via regex leftmost-match
 // behavior, which turned out to depend on accidental spacing quirks in the source data.
-const KEYWORD_RE = /(Quiz|Mid\s*Term\s*Exam|End\s*Term\s*Exam)/gi;
+// "Mid-Term Quiz" comes first so it is read as one keyword (real Term VI data: "MPBS
+// Mid-Term Quiz 12:30 PM"); before, "Mid-Term" was taken as part of the subject code, which
+// matched no subject, so the quiz was held back and never reached anyone.
+const KEYWORD_RE = /(Mid[\s-]*Term\s*Quiz|Quiz|Mid[\s-]*Term\s*Exam|End[\s-]*Term\s*Exam)/gi;
+
+/** One exam notice can name several subjects: "LGS & IMS End Term Exam", "ERPS / FTM End
+ * Term Exam", "GTA (A) & (B) Mid Term Exam" (real Term VI data). Section letters are
+ * dropped, then the codes are split on "/", a spaced "&" or "and". An unspaced "&" stays,
+ * since it is part of a real code ("B&M:D2C", "M&S"). */
+function splitSubjectCodes(code: string): string[] {
+  const parts = code
+    .replace(/\(\s*[A-Za-z]\s*\)/g, " ")
+    .split(/\s*\/\s*|\s+&(?=\s|$)|^&\s+|\s+and\s+/i)
+    .map((c) => c.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  return parts.length > 0 ? parts : [code];
+}
 
 // End-of-term block shorthand: "MoB => 9.30 am", "CV & TS:ADR => 9.30 am"
 const ARROW_EXAM_RE = /([A-Za-z0-9:&.()\s]+?)\s*=>\s*(\d{1,2}[.:]\d{2}\s*[ap]m)/gi;
@@ -20,7 +36,8 @@ const ARROW_EXAM_RE = /([A-Za-z0-9:&.()\s]+?)\s*=>\s*(\d{1,2}[.:]\d{2}\s*[ap]m)/
 // "Independence Day" used to live here; it moved into NON_TEACHING_DAYS below, so every
 // holiday is labelled the same way instead of one being an "other" event and the rest
 // falling through to unmapped.
-const OTHER_EVENT_RE = /(Registration|Tutorial\s*\d*|Guest\s*Session|Additional\s*Session)/i;
+// "Photoshoot": real Term VI data, "MBA 2025-27 Batch Photoshoot => 8.45 am Upper Plaza".
+const OTHER_EVENT_RE = /(Registration|Tutorial\s*\d*|Guest\s*Session|Additional\s*Session|Photoshoot)/i;
 
 // Non-teaching days and campus-wide events. These appear in the timetable as a bare name
 // in a session slot with no subject code, no section and no "Sn" — so they never matched
@@ -191,7 +208,9 @@ function extractEventsFromText(
       // and another digit, which is exactly the shape of a clock time, not a plain instance
       // number followed by a space.
       const afterKeyword = rawText.slice(keywordEnd);
-      const numMatch = afterKeyword.match(/^\s*-?\s*(\d+)(?![.:]\d)/);
+      // (?![\d.:]) — not just (?![.:]\d): "Quiz 12:30 PM" must not read "1" as the number
+      // and "2:30 PM" as the time (real Term VI data, "MPBS Mid-Term Quiz 12:30 PM").
+      const numMatch = afterKeyword.match(/^\s*-?\s*(\d+)(?![\d.:])/);
       const num = numMatch ? numMatch[1] : null;
       const consumedAfterKeyword = numMatch ? numMatch[0].length : 0;
 
@@ -224,20 +243,26 @@ function extractEventsFromText(
         continue;
       }
 
-      let label = type === "quiz" && num ? `${code} Quiz ${num}` : `${code} ${keyword}`;
-      if (time) label += ` — ${time}`;
-      // location stays null: Quiz / Mid-Term / End-Term cells in the source sheet state
-      // a time but never a venue (confirmed across Term I and Term II's tabs).
-      events.push({ subjectCodeRaw: code, type, label: label.trim(), location: null });
+      const codes = type === "other" ? [code] : splitSubjectCodes(code);
+      for (const c of codes) {
+        const quizWord = /^quiz$/i.test(keyword) ? "Quiz" : keyword; // plain quizzes keep their exact old label
+        let label = type === "quiz" && num ? `${c} ${quizWord} ${num}` : `${c} ${keyword}`;
+        if (time) label += ` — ${time}`;
+        // location stays null: Quiz / Mid-Term / End-Term cells in the source sheet state
+        // a time but never a venue (confirmed across Term I and Term II's tabs).
+        events.push({ subjectCodeRaw: c, type, label: label.trim(), location: null });
+      }
     }
     return events;
   }
 
-  // Pass 2: end-of-term arrow shorthand, e.g. "MoB => 9.30 am", possibly multiple codes via "&"
+  // Pass 2: end-of-term arrow shorthand, e.g. "MoB => 9.30 am", possibly multiple codes via "&".
+  // A named one-off event written with an arrow ("Batch Photoshoot => 8.45 am") is not an
+  // exam, so it skips this pass and goes to Pass 3.
   const events2: Array<{ subjectCodeRaw: string | null; type: "quiz" | "endterm" | "other"; label: string; location: string | null }> = [];
   let m: RegExpExecArray | null;
   const re2 = new RegExp(ARROW_EXAM_RE);
-  while ((m = re2.exec(rawText)) !== null) {
+  while (!OTHER_EVENT_RE.test(rawText) && (m = re2.exec(rawText)) !== null) {
     const codes = m[1]
       .trim()
       .split(/\s*&\s*/)
