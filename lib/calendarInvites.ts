@@ -46,23 +46,22 @@
 
 import { createHash } from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { TERM_5 } from '@/lib/term5';
 import { TERM_6 } from '@/lib/term6';
 import { TERM_2 } from '@/lib/term2';
 
 // ---------- configuration ----------
 
 // Which terms each batch's calendars carry — same lists as sync-timetable's BATCH_CONFIGS.
-// A batch can carry more than one term at once: from Dec 2026 MBA2 carries Term V (its last
-// classes and end-term exams, to 15 Dec) AND Term VI (from 20 Dec), so Term VI reaches
-// students' calendars early without touching Term V. Oldest term first, newest last.
+// A batch can carry more than one term at once (oldest first, newest last): in early Dec 2026
+// MBA2 carried Term V and Term VI together so Term VI reached calendars before it started.
+// Term V ended 15 Dec, so it has been dropped from the front of MBA2's list.
 //
 // Every calendar key includes the term of the class itself (not the newest term), so adding
 // a term never changes the keys of the classes already on calendars. Once a term is over,
 // drop it from the front of its list: its classes are all in the past by then, and past
 // classes are never touched.
 export const BATCH_TERMS: Record<string, string[]> = {
-  'MBA 2025-27': [TERM_5, TERM_6],
+  'MBA 2025-27': [TERM_6],
   'MBA 2026-28': [TERM_2]
 };
 

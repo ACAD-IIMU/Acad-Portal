@@ -6,7 +6,6 @@ import { createClient } from "@supabase/supabase-js";
 import type { ParsedSession, UnmappedEntry } from "@/lib/parseTimetable";
 import type { EndTermExamEntry } from "@/lib/parseGridTimetable";
 import { driveForServiceAccount, TIMETABLE_SERVICE_ACCOUNT } from "@/lib/googleClients";
-import { TERM_5 } from "@/lib/term5";
 import { TERM_2 } from "@/lib/term2";
 import { TERM_6 } from "@/lib/term6";
 
@@ -95,10 +94,10 @@ const BATCH_CONFIGS: Record<
 > = {
   mba2: {
     fileId: "1OjH92BHuiKBIqai-YTiR0Hx2DFZ2lkpM", // MBA 2025-27 Batch Timetable.xlsx
-    // Term VI is synced alongside Term V (Dec 2026) so students can see and plan the
-    // next term on Home while Term V's last classes and exams (to 19 Dec) still show.
-    // Once Term V is over, drop TERM_5 from this list: its rows simply stay as they were.
-    terms: [TERM_5, TERM_6],
+    // Term VI was synced alongside Term V in early Dec 2026 so students could plan ahead.
+    // Term V is over (last class 13 Dec, last exam 15 Dec), so only Term VI is synced now;
+    // Term V's rows simply stay in the database as they were.
+    terms: [TERM_6],
     batchLabel: "MBA 2025-27",
     isNativeSheet: false,
     parse: async (buffer, term) => (await import("@/lib/parseTimetable")).parseTimetableWorkbook(buffer, term),
