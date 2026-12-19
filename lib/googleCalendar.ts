@@ -1,6 +1,5 @@
 import { calendarForRefreshToken, type calendar_v3 } from '@/lib/googleClients';
 import { createAdminClient } from '@/lib/supabase/server';
-import { TERM_5 } from '@/lib/term5';
 import { TERM_6 } from '@/lib/term6';
 import { TERM_2 } from '@/lib/term2';
 
@@ -230,8 +229,8 @@ export async function pushScheduleToCalendar(studentId: string): Promise<PushRes
     .eq('id', studentId)
     .maybeSingle();
   const isMba1 = studentRow?.cohort === 'MBA1';
-  // MBA2 carries Term V and Term VI together until Term V is over (same lists as BATCH_TERMS).
-  const terms = isMba1 ? [TERM_2] : [TERM_5, TERM_6];
+  // Same lists as BATCH_TERMS (lib/calendarInvites.ts). Term V is over, so MBA2 is Term VI only.
+  const terms = isMba1 ? [TERM_2] : [TERM_6];
   const batchLabel = studentRow?.batch_label;
 
   const { data: tokenRow } = await admin
