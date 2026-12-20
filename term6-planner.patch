@@ -1,0 +1,6726 @@
+From 3474c5637a80706e211ea1d14552dafb85b0908c Mon Sep 17 00:00:00 2001
+From: vishwesh <khemnarvishwesh@gmail.com>
+Date: Thu, 5 Nov 2026 14:26:21 +0100
+Subject: [PATCH] Term Planner: Term VI dataset and second-year credit budget
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Regenerate data/termPlanner.json from the Term VI sheet
+  (20 Dec 2026 – 6 Mar 2027, 21 courses, 30 sections incl. Capstone A–E).
+- Parser: handle Term VI quirks (comma-separated catalogue codes, stray
+  quotes before codes, section-less combined sessions like "CE - S1",
+  merged "<= End Term Exam =>" pointer cells, multi-course exam cells,
+  text month labels with curly quotes).
+- New "Your Term VI credits" card: credits so far in the second year,
+  optional Term VI CIS (+4), Capstone (+2) counted for everyone. Shows the
+  elective range that keeps the year at 60–64, and both planner tabs use
+  it as their cap and target. Capstone no longer counts toward electives.
+- Reopen the planner for MBA2 (page gate + sidebar); MBA1 stays blocked.
+- Fix "Evenly distributed classes": count empty weekdays as 0, so a
+  timetable piled onto a few days no longer scores as perfectly even.
+- Generate results: a "Not fully met" note on each option that misses a
+  yes/no preference, with the day count, the sections causing it, and
+  whether any clash-free option avoids it.
+- Remove the relative score bar from Generate results: it showed 100%
+  on the best option even when preferences were not met.
+- Capstone is required: listed first in both tabs, always selected, and
+  locked (no remove button; its section can still be changed).
+- README updated for Term VI and the credit rules.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ app/planner/CreditBadge.tsx      |   61 +
+ app/planner/CreditBudgetCard.tsx |  126 ++
+ app/planner/LockIcon.tsx         |   20 +
+ app/planner/ManualBuilder.tsx    |   81 +-
+ app/planner/PlannerClient.tsx    |   66 +-
+ app/planner/README.md            |   65 +-
+ app/planner/SmartGenerator.tsx   |  118 +-
+ app/planner/page.tsx             |   13 +-
+ app/planner/plannerLogic.ts      |   83 +-
+ components/Sidebar.tsx           |   13 +-
+ data/termPlanner.json            | 3557 ++++++++++++++----------------
+ lib/eapCredits.ts                |   54 +-
+ lib/plannerTypes.ts              |    4 +-
+ scripts/parse_term_planner.py    |  130 +-
+ 14 files changed, 2314 insertions(+), 2077 deletions(-)
+ create mode 100644 app/planner/CreditBadge.tsx
+ create mode 100644 app/planner/CreditBudgetCard.tsx
+ create mode 100644 app/planner/LockIcon.tsx
+
+diff --git a/app/planner/CreditBadge.tsx b/app/planner/CreditBadge.tsx
+new file mode 100644
+index 0000000..929b083
+--- /dev/null
++++ b/app/planner/CreditBadge.tsx
+@@ -0,0 +1,61 @@
++// app/planner/CreditBadge.tsx
++//
++// Elective credits picked so far against the student's Term VI range, shared by
++// both planner tabs. Capstone isn't in `credits`: it's already in the budget.
++
++import type { CreditBudget } from './plannerLogic';
++
++export function CreditBadge({ credits, budget }: { credits: number; budget: CreditBudget }) {
++  const short = budget.personal && credits < budget.min;
++  const full = credits >= budget.max;
++  const range = budget.personal && budget.min !== budget.max ? `${budget.min}–${budget.max}` : `${budget.max}`;
++
++  return (
++    <span
++      className={`text-xs font-mono font-semibold px-2 py-1 rounded-full whitespace-nowrap ${
++        credits === 0
++          ? 'text-inkFaint bg-cream'
++          : short
++          ? 'text-gold-600 bg-gold-100'
++          : full
++          ? 'text-danger bg-danger-100'
++          : 'text-brand-800 bg-brand-50 border border-brand-100'
++      }`}
++    >
++      {credits} / {range} cr
++    </span>
++  );
++}
++
++export function CreditHint({ credits, budget }: { credits: number; budget: CreditBudget }) {
++  if (!budget.personal) {
++    return (
++      <p className="text-[11px] text-inkFaint mb-2">
++        Fill in &ldquo;Your Term VI credits&rdquo; above to see your own range. Until then electives are
++        capped at {budget.max}.
++      </p>
++    );
++  }
++  if (credits > budget.max) {
++    return (
++      <p className="text-[11px] text-danger mb-2">
++        {credits - budget.max} credits over your maximum of {budget.max}. Remove a course.
++      </p>
++    );
++  }
++  if (credits < budget.min) {
++    return (
++      <p className="text-[11px] text-gold-600 mb-2">
++        Add {budget.min - credits} more elective credit{budget.min - credits === 1 ? '' : 's'} to reach your
++        minimum.
++      </p>
++    );
++  }
++  return (
++    <p className="text-[11px] text-inkSoft mb-2">
++      {credits === budget.max
++        ? 'You’ve reached your maximum.'
++        : `Within your range. Up to ${budget.max - credits} more credits allowed.`}
++    </p>
++  );
++}
+diff --git a/app/planner/CreditBudgetCard.tsx b/app/planner/CreditBudgetCard.tsx
+new file mode 100644
+index 0000000..05e7702
+--- /dev/null
++++ b/app/planner/CreditBudgetCard.tsx
+@@ -0,0 +1,126 @@
++// app/planner/CreditBudgetCard.tsx
++//
++// "Your Term VI credits": the student enters the second-year credits they
++// already have (Term IV + Term V, any CIS included) and whether they're taking
++// a CIS this term. Capstone's 2 credits are always counted. The card then says
++// how many elective credits to pick, and that range becomes the credit cap and
++// target in both planner tabs. Rules live in lib/eapCredits.ts.
++
++'use client';
++
++import { CREDIT_RULES, type Term6Budget } from '@/lib/eapCredits';
++
++export default function CreditBudgetCard({
++  soFarRaw,
++  onSoFarChange,
++  term6Cis,
++  onTerm6CisChange,
++  budget,
++}: {
++  soFarRaw: string;
++  onSoFarChange: (v: string) => void;
++  term6Cis: boolean;
++  onTerm6CisChange: (v: boolean) => void;
++  budget: Term6Budget | null; // null until a number is entered
++}) {
++  const R = CREDIT_RULES;
++  const soFar = parseInt(soFarRaw, 10);
++
++  return (
++    <section className="card p-4 md:p-5">
++      <div className="flex flex-col md:flex-row md:items-start gap-5">
++        {/* ── Inputs ── */}
++        <div className="flex-1 grid gap-3 min-w-0">
++          <div>
++            <h2 className="text-base">Your Term VI credits</h2>
++            <p className="text-xs text-inkSoft mt-0.5 max-w-[60ch]">
++              Your second year has to total {R.year.min}–{R.year.max} credits. Enter what you
++              already have and the planner works out how many elective credits to take.
++            </p>
++          </div>
++
++          <label className="grid gap-1">
++            <span className="text-xs font-semibold text-inkSoft">
++              Credits so far in the second year
++              <span className="font-normal text-inkFaint"> (Term IV + Term V, any CIS included)</span>
++            </span>
++            <input
++              type="number"
++              inputMode="numeric"
++              min={0}
++              step={2}
++              value={soFarRaw}
++              onChange={(e) => onSoFarChange(e.target.value)}
++              placeholder="e.g. 44"
++              aria-invalid={budget !== null && budget.errors.length > 0}
++              className={`w-32 text-lg font-mono px-3 py-1.5 border-2 rounded-lg bg-white focus:outline-none ${
++                budget && budget.errors.length ? 'border-danger' : 'border-line focus:border-brand-700'
++              }`}
++            />
++          </label>
++
++          <label className="flex items-center gap-2.5 cursor-pointer select-none w-fit">
++            <input
++              type="checkbox"
++              checked={term6Cis}
++              onChange={(e) => onTerm6CisChange(e.target.checked)}
++              className="w-4 h-4 accent-brand-800"
++            />
++            <span className="text-sm text-ink">
++              I&apos;m taking a CIS in Term VI <span className="text-inkFaint">(+{R.cis} credits)</span>
++            </span>
++          </label>
++
++          <div className="flex items-center gap-2.5 text-sm text-inkSoft">
++            <span className="w-4 h-4 rounded bg-brand-900 text-white text-[10px] font-bold flex items-center justify-center">
++              ✓
++            </span>
++            <span>
++              Capstone Exercise{' '}
++              <span className="text-inkFaint">(+{R.capstone} credits, counted for everyone)</span>
++            </span>
++          </div>
++        </div>
++
++        {/* ── Result ── */}
++        <div
++          aria-live="polite"
++          className="md:w-72 rounded-card border border-line bg-cream p-4 text-center"
++        >
++          {budget === null ? (
++            <p className="text-sm text-inkFaint py-4">
++              Enter your credits so far to see how many elective credits to take.
++            </p>
++          ) : budget.errors.length ? (
++            <p className="text-sm text-danger py-2">{budget.errors[0]}</p>
++          ) : (
++            <>
++              <div className="text-xs font-semibold uppercase tracking-wide text-inkSoft">
++                Take this many elective credits
++              </div>
++              <div className="font-display text-5xl font-bold text-brand-700 leading-tight mt-1">
++                {budget.electiveMin === budget.electiveMax
++                  ? budget.electiveMax
++                  : `${budget.electiveMin}–${budget.electiveMax}`}
++              </div>
++              <div className="text-xs text-inkFaint mt-1.5 font-mono">
++                {soFar} so far + {budget.fixed} ({term6Cis ? 'Capstone + CIS' : 'Capstone'}) + electives
++                = {R.year.min}–{R.year.max}
++              </div>
++              {budget.electiveMin === 0 && (
++                <p className="text-xs text-inkSoft mt-2">
++                  You already reach {R.year.min}, so electives are optional this term.
++                </p>
++              )}
++              {budget.warnings.map((w) => (
++                <p key={w} className="text-xs text-gold-600 mt-2">
++                  {w}
++                </p>
++              ))}
++            </>
++          )}
++        </div>
++      </div>
++    </section>
++  );
++}
+diff --git a/app/planner/LockIcon.tsx b/app/planner/LockIcon.tsx
+new file mode 100644
+index 0000000..57863be
+--- /dev/null
++++ b/app/planner/LockIcon.tsx
+@@ -0,0 +1,20 @@
++// app/planner/LockIcon.tsx — marks a course that is required and can't be removed.
++
++export default function LockIcon({ size = 14 }: { size?: number }) {
++  return (
++    <svg
++      width={size}
++      height={size}
++      viewBox="0 0 24 24"
++      fill="none"
++      stroke="currentColor"
++      strokeWidth="2"
++      strokeLinecap="round"
++      strokeLinejoin="round"
++      aria-hidden="true"
++    >
++      <rect x="4" y="11" width="16" height="10" rx="2" />
++      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
++    </svg>
++  );
++}
+diff --git a/app/planner/ManualBuilder.tsx b/app/planner/ManualBuilder.tsx
+index 06644a9..b25a147 100644
+--- a/app/planner/ManualBuilder.tsx
++++ b/app/planner/ManualBuilder.tsx
+@@ -9,26 +9,41 @@
+ import { useEffect, useMemo, useRef, useState } from 'react';
+ import type { PlannerData } from '@/lib/plannerTypes';
+ import {
+-  CREDIT_LIMIT,
+   detectClashes,
+   formatDate,
++  isCapstone,
+   slotLabel,
+   truncate,
++  type CreditBudget,
+   type Lookups,
+ } from './plannerLogic';
+ import TimetableGrid from './TimetableGrid';
++import { CreditBadge, CreditHint } from './CreditBadge';
++import LockIcon from './LockIcon';
+ 
+ const STORAGE_KEY = 'acad-planner-manual';
+ 
+ export default function ManualBuilder({
+   data,
+   lookups,
++  budget,
+ }: {
+   data: PlannerData;
+   lookups: Lookups;
++  budget: CreditBudget;
+ }) {
++  // Required courses (Capstone) start selected on their first section.
++  const requiredDefaults = useMemo(
++    () =>
++      Object.fromEntries(lookups.required.map((s) => [s, data.subject_sections[s][0]])) as Record<
++        string,
++        string
++      >,
++    [lookups.required, data]
++  );
++
+   // subject name -> chosen section code
+-  const [selections, setSelections] = useState<Record<string, string>>({});
++  const [selections, setSelections] = useState<Record<string, string>>(requiredDefaults);
+   const [query, setQuery] = useState('');
+   const [dropdownOpen, setDropdownOpen] = useState(false);
+   const [hydrated, setHydrated] = useState(false);
+@@ -41,7 +56,7 @@ export default function ManualBuilder({
+       const raw = window.localStorage.getItem(STORAGE_KEY);
+       if (raw) {
+         const saved = JSON.parse(raw) as Record<string, string>;
+-        const valid: Record<string, string> = {};
++        const valid: Record<string, string> = { ...requiredDefaults };
+         for (const [subject, code] of Object.entries(saved)) {
+           if (data.subject_sections[subject]?.includes(code)) valid[subject] = code;
+         }
+@@ -51,7 +66,7 @@ export default function ManualBuilder({
+       // corrupt or unavailable storage is not worth failing the page over
+     }
+     setHydrated(true);
+-  }, [data]);
++  }, [data, requiredDefaults]);
+ 
+   useEffect(() => {
+     if (hydrated) window.localStorage.setItem(STORAGE_KEY, JSON.stringify(selections));
+@@ -68,7 +83,8 @@ export default function ManualBuilder({
+     return () => document.removeEventListener('mousedown', onDown);
+   }, []);
+ 
+-  const chosenSubjects = Object.keys(selections).sort();
++  // Same order as the course list: required first, then alphabetical.
++  const chosenSubjects = lookups.subjects.filter((s) => selections[s]);
+   const codes = useMemo(() => Object.values(selections).filter(Boolean), [selections]);
+   const clashes = useMemo(() => detectClashes(data, codes), [data, codes]);
+   const clashCodes = useMemo(
+@@ -76,8 +92,9 @@ export default function ManualBuilder({
+     [clashes]
+   );
+ 
++  // Elective credits only: Capstone is already counted in the budget.
+   const credits = chosenSubjects.reduce(
+-    (sum, subject) => sum + (data.courses[selections[subject]]?.credits ?? 0),
++    (sum, subject) => sum + lookups.electiveCreditsOf(subject),
+     0
+   );
+ 
+@@ -93,13 +110,14 @@ export default function ManualBuilder({
+ 
+   function addSubject(subject: string) {
+     if (selections[subject]) return;
+-    if (credits + lookups.creditsOf(subject) > CREDIT_LIMIT) return;
++    if (credits + lookups.electiveCreditsOf(subject) > budget.max) return;
+     setSelections((prev) => ({ ...prev, [subject]: data.subject_sections[subject][0] }));
+     setQuery('');
+     setDropdownOpen(false);
+   }
+ 
+   function removeSubject(subject: string) {
++    if (isCapstone(subject)) return; // required for everyone
+     setSelections((prev) => {
+       const next = { ...prev };
+       delete next[subject];
+@@ -157,22 +175,13 @@ export default function ManualBuilder({
+     <div className="grid grid-cols-1 lg:grid-cols-[320px_minmax(0,1fr)] gap-5 items-start">
+       {/* ── Selection panel ── */}
+       <section className="card p-4">
+-        <div className="flex items-center justify-between mb-3">
++        <div className="flex items-center justify-between mb-2">
+           <h2 className="text-xs font-semibold text-inkFaint uppercase tracking-wider">
+             Your subjects
+           </h2>
+-          <span
+-            className={`text-xs font-mono font-semibold px-2 py-1 rounded-full ${
+-              credits === 0
+-                ? 'text-inkFaint bg-cream'
+-                : credits >= CREDIT_LIMIT
+-                ? 'text-danger bg-danger-100'
+-                : 'text-brand-800 bg-brand-50 border border-brand-100'
+-            }`}
+-          >
+-            {credits} / {CREDIT_LIMIT} credits
+-          </span>
++          <CreditBadge credits={credits} budget={budget} />
+         </div>
++        <CreditHint credits={credits} budget={budget} />
+ 
+         <div className="flex flex-col gap-2">
+           {chosenSubjects.length === 0 && (
+@@ -184,6 +193,7 @@ export default function ManualBuilder({
+             const selected = selections[subject];
+             const hasClash = clashCodes.has(selected);
+             const [bg, fg, accent] = lookups.colorOf(subject);
++            const locked = isCapstone(subject);
+ 
+             return (
+               <div
+@@ -201,7 +211,7 @@ export default function ManualBuilder({
+                     {truncate(subject, 30)}
+                   </div>
+                   <div className="text-[11px] text-inkFaint truncate">
+-                    {sections.join(' / ')}
++                    {locked ? 'Required for everyone · pick your section' : sections.join(' / ')}
+                   </div>
+                 </div>
+ 
+@@ -229,13 +239,23 @@ export default function ManualBuilder({
+                   </span>
+                 )}
+ 
+-                <button
+-                  onClick={() => removeSubject(subject)}
+-                  aria-label={`Remove ${subject}`}
+-                  className="w-7 h-7 rounded-full text-inkFaint hover:text-danger hover:bg-danger-100 transition flex items-center justify-center flex-shrink-0"
+-                >
+-                  ✕
+-                </button>
++                {locked ? (
++                  <span
++                    title="Required for everyone, can't be removed"
++                    aria-label={`${subject} is required and can't be removed`}
++                    className="w-7 h-7 text-inkFaint flex items-center justify-center flex-shrink-0"
++                  >
++                    <LockIcon />
++                  </span>
++                ) : (
++                  <button
++                    onClick={() => removeSubject(subject)}
++                    aria-label={`Remove ${subject}`}
++                    className="w-7 h-7 rounded-full text-inkFaint hover:text-danger hover:bg-danger-100 transition flex items-center justify-center flex-shrink-0"
++                  >
++                    ✕
++                  </button>
++                )}
+               </div>
+             );
+           })}
+@@ -261,7 +281,8 @@ export default function ManualBuilder({
+               ) : (
+                 suggestions.map((subject) => {
+                   const added = Boolean(selections[subject]);
+-                  const wouldExceed = !added && credits + lookups.creditsOf(subject) > CREDIT_LIMIT;
++                  const wouldExceed =
++                    !added && credits + lookups.electiveCreditsOf(subject) > budget.max;
+                   return (
+                     <button
+                       key={subject}
+@@ -279,7 +300,9 @@ export default function ManualBuilder({
+                       </span>
+                       {added && <span className="text-inkFaint text-[11px] ml-1">· added</span>}
+                       {wouldExceed && (
+-                        <span className="text-danger text-[11px] ml-1">· exceeds {CREDIT_LIMIT} credit limit</span>
++                        <span className="text-danger text-[11px] ml-1">
++                          · exceeds your maximum of {budget.max}
++                        </span>
+                       )}
+                     </button>
+                   );
+diff --git a/app/planner/PlannerClient.tsx b/app/planner/PlannerClient.tsx
+index a05cb42..6b7bec7 100644
+--- a/app/planner/PlannerClient.tsx
++++ b/app/planner/PlannerClient.tsx
+@@ -1,30 +1,78 @@
+ // app/planner/PlannerClient.tsx
+ //
+-// Tab shell around the two planning modes. Everything below this point is
+-// client-side: the dataset is a static import, so no round trips are needed
+-// while the student experiments with selections.
++// Tab shell around the two planning modes, with the Term VI credit card above
++// them. Everything below this point is client-side: the dataset is a static
++// import, so no round trips are needed while the student experiments with
++// selections.
+ 
+ 'use client';
+ 
+-import { useMemo, useState } from 'react';
++import { useEffect, useMemo, useState } from 'react';
+ import type { PlannerData } from '@/lib/plannerTypes';
+-import { buildLookups } from './plannerLogic';
++import { computeTerm6Electives } from '@/lib/eapCredits';
++import { FALLBACK_BUDGET, buildLookups, type CreditBudget } from './plannerLogic';
++import CreditBudgetCard from './CreditBudgetCard';
+ import ManualBuilder from './ManualBuilder';
+ import SmartGenerator from './SmartGenerator';
+ 
+ type Tab = 'manual' | 'smart';
+ 
+ const TABS: { id: Tab; label: string; hint: string }[] = [
+-  { id: 'manual', label: 'Build my own', hint: 'Pick sections yourself and watch for overlaps' },
+   { id: 'smart', label: 'Generate for me', hint: 'Set preferences and get ranked options' },
++  { id: 'manual', label: 'Build my own', hint: 'Pick sections yourself and watch for overlaps' },
+ ];
+ 
++const CREDITS_KEY = 'acad-planner-credits';
++
+ export default function PlannerClient({ data }: { data: PlannerData }) {
+-  const [tab, setTab] = useState<Tab>('manual');
++  const [tab, setTab] = useState<Tab>('smart');
+   const lookups = useMemo(() => buildLookups(data), [data]);
+ 
++  // ── Credit budget inputs, remembered on this device ──
++  const [soFarRaw, setSoFarRaw] = useState('');
++  const [term6Cis, setTerm6Cis] = useState(false);
++  const [hydrated, setHydrated] = useState(false);
++
++  useEffect(() => {
++    try {
++      const saved = JSON.parse(window.localStorage.getItem(CREDITS_KEY) ?? 'null');
++      if (saved && typeof saved.soFar === 'string') setSoFarRaw(saved.soFar);
++      if (saved && typeof saved.term6Cis === 'boolean') setTerm6Cis(saved.term6Cis);
++    } catch {
++      // unavailable or corrupt storage just means starting blank
++    }
++    setHydrated(true);
++  }, []);
++
++  useEffect(() => {
++    if (!hydrated) return;
++    try {
++      window.localStorage.setItem(CREDITS_KEY, JSON.stringify({ soFar: soFarRaw, term6Cis }));
++    } catch {
++      // not worth failing over
++    }
++  }, [soFarRaw, term6Cis, hydrated]);
++
++  const term6 = useMemo(() => {
++    if (soFarRaw.trim() === '') return null;
++    return computeTerm6Electives({ creditsSoFar: Number(soFarRaw), term6Cis });
++  }, [soFarRaw, term6Cis]);
++
++  const budget: CreditBudget =
++    term6 && term6.errors.length === 0
++      ? { min: term6.electiveMin, max: term6.electiveMax, personal: true }
++      : FALLBACK_BUDGET;
++
+   return (
+     <div className="flex flex-col gap-5">
++      <CreditBudgetCard
++        soFarRaw={soFarRaw}
++        onSoFarChange={setSoFarRaw}
++        term6Cis={term6Cis}
++        onTerm6CisChange={setTerm6Cis}
++        budget={term6}
++      />
++
+       <nav className="flex gap-1 border-b border-line">
+         {TABS.map((t) => (
+           <button
+@@ -45,10 +93,10 @@ export default function PlannerClient({ data }: { data: PlannerData }) {
+       {/* Both trees stay mounted so switching tabs doesn't discard a selection
+           or a generated result the student is still comparing against. */}
+       <div className={tab === 'manual' ? '' : 'hidden'}>
+-        <ManualBuilder data={data} lookups={lookups} />
++        <ManualBuilder data={data} lookups={lookups} budget={budget} />
+       </div>
+       <div className={tab === 'smart' ? '' : 'hidden'}>
+-        <SmartGenerator data={data} lookups={lookups} />
++        <SmartGenerator data={data} lookups={lookups} budget={budget} />
+       </div>
+     </div>
+   );
+diff --git a/app/planner/README.md b/app/planner/README.md
+index f4c04c5..ce2493a 100644
+--- a/app/planner/README.md
++++ b/app/planner/README.md
+@@ -13,7 +13,9 @@ split into components so each piece is readable on its own.
+ ```
+ app/planner/
+ ├── page.tsx            # server component — sidebar, header, loads the dataset
+-├── PlannerClient.tsx   # tab shell (both tabs stay mounted; state survives switching)
++├── PlannerClient.tsx   # credit card + tab shell (both tabs stay mounted; state survives switching)
++├── CreditBudgetCard.tsx # "Your Term VI credits": credits so far, Term VI CIS, Capstone
++├── CreditBadge.tsx     # elective credits vs the student’s range, used by both tabs
+ ├── ManualBuilder.tsx   # subject/section picker + clash banner + Excel export
+ ├── SmartGenerator.tsx  # preference picker + ranked results
+ ├── TimetableGrid.tsx   # the date × slot grid, shared by both tabs
+@@ -24,8 +26,9 @@ data/termPlanner.json   # generated dataset (see below)
+ scripts/parse_term_planner.py
+ ```
+ 
+-Current dataset: **Term V, 13 Sep – 19 Dec 2026** — 98 calendar days (73 with
+-classes), 27 sections across 22 courses, 26 exam entries.
++Current dataset: **Term VI, 20 Dec 2026 – 6 Mar 2027** — 77 calendar days (63 with
++classes), 30 sections across 21 courses (Capstone included), 19 exam entries.
++Every course has a complete S1–S10 or S1–S20 run, with no gaps or duplicates.
+ 
+ ## Regenerating the data each term
+ 
+@@ -36,7 +39,7 @@ courses the student hasn't taken.
+ 
+ ```bash
+ pip install openpyxl
+-python3 scripts/parse_term_planner.py "MBA 2025-27 Batch Timetable.xlsx" --term "Term V"
++python3 scripts/parse_term_planner.py "MBA 2025-27 Batch Timetable.xlsx" --term "Term VI"
+ ```
+ 
+ This overwrites `data/termPlanner.json`. Commit it and redeploy — the page is
+@@ -47,6 +50,27 @@ a "timetable data missing" notice with this command rather than an empty grid.
+ 
+ ### Things the parser handles that would otherwise corrupt the data
+ 
++Term VI added these:
++
++- **Comma-separated catalogue codes.** Capstone is listed as `CE (A), CE (B)` /
++  `CE (C), CE (D)` / `CE (E)`. Codes split on commas as well as newlines.
++- **Stray quote before a code.** `'GTA (B) - S4` and `- S7`. Leading quotes are stripped.
++- **Combined sessions.** `CE - S1 (Combined online session for all sections)` has
++  no section letter. A base code whose catalogue entries are all sectioned expands
++  to every section, so CE S1/S4–S8 count for CE (A)–(E). Parenthetical-only
++  fragments are notes and are skipped.
++- **Exam pointer cells.** 2–6 Mar has one merged `<= End Term Exam, 9.30 am /
++  End Term Exam, 2.30 pm =>` cell with bare codes on either side (`M&S`, `GTA (A)
++  & (B)`, `DPM`, `BSBAS`). Those become exams at the arrow’s time. The arrow cell
++  itself isn’t recorded.
++- **Multi-course exams.** `ERPS / FTM End Term Exam`. A cell that is only exam
++  text isn’t split on `/`.
++- **Month labels as text with a curly quote** (`Dec. ‘26`). Every label is now
++  rebuilt as `Dec '26`.
++
++Earlier terms:
++
++
+ Each of these is real in the Term V sheet and was found by running the parser
+ against it, not anticipated in advance.
+ 
+@@ -84,12 +108,15 @@ against it, not anticipated in advance.
+ 
+ The parser reports three things to stderr: codes scheduled but missing from the
+ catalogue, catalogue codes never scheduled, and cell fragments it didn't read as
+-classes. On Term V the first two are empty and the third is exactly the five
+-holidays/notices (Diwali, Dussehra, Gandhi Jayanti, Solaris, Registration).
++classes. On Term VI the first two are empty and the third is only holidays and
++notices (Christmas, Finclave, Republic Day, Audacity, Registration, the batch
++photoshoot).
+ **If that list ever contains something that looks like a class, it's a bug.**
+ 
+ ### Known gaps in the source sheet (not parser bugs)
+ 
++None in Term VI. Term V had:
++
+ - **CTO** has no `S14`, and `S9` appears twice (28 Oct and 9 Nov).
+ - **NGO** has no `S5` or `S6`.
+ 
+@@ -97,6 +124,24 @@ Verified against the raw cells — the sheet really is written that way. Neither
+ affects the planner: session numbers are labels, and clash detection only cares
+ which slots a section occupies.
+ 
++## Credits
++
++The second year must total **60–64** credits (`lib/eapCredits.ts`). The
++"Your Term VI credits" card asks for:
++
++- credits already earned in the second year (Term IV + Term V, any CIS included)
++- whether the student is taking a CIS in Term VI (+4)
++
++Capstone’s 2 credits are always counted. The card shows the elective range:
++`60 − so far − fixed` to `64 − so far − fixed`, where fixed = 2, or 6 with a CIS.
++That range becomes the cap and the target in both tabs. Capstone is required:
++both tabs list it first, keep it selected and show a lock instead of a remove
++button. Its section can still be changed (Build my own) or chosen by the
++generator, so clashes with it are checked, but it never counts toward the
++elective total. Until the card is filled in, electives are capped at 20
++(64 − the 42-credit Term IV + V minimum − 2). The inputs are saved in
++`localStorage` under `acad-planner-credits`.
++
+ ## Clash detection
+ 
+ Two selected sections in the same slot on the same day. That's the whole rule —
+@@ -106,8 +151,8 @@ so the banner appears the instant a conflict exists.
+ ## Scoring
+ 
+ Each valid combination starts at 1000; preferences only move it relative to its
+-siblings, so the absolute score is meaningless — only the ranking matters. The
+-displayed percentage is the score normalized across the shown options.
++siblings, so the absolute score is meaningless — only the ranking matters, and
++the UI shows only the order (Best / 2nd / 3rd option), never the score.
+ 
+ | Preference | Effect |
+ |---|---|
+@@ -115,13 +160,15 @@ displayed percentage is the score normalized across the shown options.
+ | No 6:45 pm class | −50 per day with a class in `s6` |
+ | Free weekends | −100 per day with a Sat/Sun class |
+ | Maximise gap days | +30 per fully free day |
+-| Evenly distributed | −3 × variance of per-weekday class counts |
++| Evenly distributed | −3 × variance of class counts across all seven weekdays (empty days count as 0) |
+ | Minimise gaps | −10 per idle slot sandwiched between classes |
+ 
+ `checkImpossible()` runs first and flags preferences that are arithmetically
+ unsatisfiable — e.g. every section of a course meets only at 9 am. That's shown
+ as a warning; generation still proceeds.
+ 
++Each result card shows a **Not fully met** note for every yes/no preference it misses (no 9 am, no 6:45 pm, free weekends): how many days break it and which sections cause it (`prefShortfall()`). If no clash-free option meets it fully, the note says so, so students know it is the courses, not the planner. The ranking preferences (gap days, even spread, fewer gaps) have no pass/fail and get no note.
++
+ `cartesian()` refuses to enumerate past 200,000 combinations and the UI shows a
+ "too many combinations" message instead of freezing the tab.
+ 
+diff --git a/app/planner/SmartGenerator.tsx b/app/planner/SmartGenerator.tsx
+index b88ed46..4190cd6 100644
+--- a/app/planner/SmartGenerator.tsx
++++ b/app/planner/SmartGenerator.tsx
+@@ -9,39 +9,47 @@
+ import { useMemo, useState } from 'react';
+ import type { PlannerData } from '@/lib/plannerTypes';
+ import {
+-  CREDIT_LIMIT,
+   PREFERENCES,
+   buildClashMatrix,
+   comboCount,
+   detectClashes,
+   feasibilityFor,
+   generate,
++  isCapstone,
+   prefMet,
++  prefShortfall,
++  SHORTFALL_TEXT,
+   validCombosFor,
+   truncate,
++  type CreditBudget,
+   type GenerationResult,
+   type Lookups,
+   type PrefId,
+ } from './plannerLogic';
+ import TimetableGrid from './TimetableGrid';
++import { CreditBadge, CreditHint } from './CreditBadge';
++import LockIcon from './LockIcon';
+ 
+ const BADGES = ['Best option', '2nd option', '3rd option'];
+ 
+ export default function SmartGenerator({
+   data,
+   lookups,
++  budget,
+ }: {
+   data: PlannerData;
+   lookups: Lookups;
++  budget: CreditBudget;
+ }) {
+-  const [subjects, setSubjects] = useState<Set<string>>(new Set());
++  // Required courses (Capstone) are always in the selection.
++  const [subjects, setSubjects] = useState<Set<string>>(() => new Set(lookups.required));
+   const [prefs, setPrefs] = useState<Set<PrefId>>(new Set());
+   const [result, setResult] = useState<GenerationResult | null>(null);
+   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
+   const [openPreview, setOpenPreview] = useState<number | null>(null);
+ 
+   const usedCredits = useMemo(
+-    () => [...subjects].reduce((sum, s) => sum + lookups.creditsOf(s), 0),
++    () => [...subjects].reduce((sum, s) => sum + lookups.electiveCreditsOf(s), 0),
+     [subjects, lookups]
+   );
+ 
+@@ -67,6 +75,7 @@ export default function SmartGenerator({
+   );
+ 
+   function toggleSubject(subject: string) {
++    if (isCapstone(subject)) return; // required for everyone
+     setSubjects((prev) => {
+       const next = new Set(prev);
+       if (next.has(subject)) {
+@@ -74,7 +83,7 @@ export default function SmartGenerator({
+       } else {
+         // Hard-stop at the credit cap rather than letting a selection be built
+         // that could never be registered.
+-        if (usedCredits + lookups.creditsOf(subject) > CREDIT_LIMIT) return prev;
++        if (usedCredits + lookups.electiveCreditsOf(subject) > budget.max) return prev;
+         next.add(subject);
+       }
+       return next;
+@@ -118,40 +127,40 @@ export default function SmartGenerator({
+     setTimeout(() => setCopiedIndex(null), 2000);
+   }
+ 
+-  // Normalization bounds for the score bars. Seeded from the options themselves
+-  // rather than from 0 — the scores cluster near 1000, so folding a 0 into the
+-  // range would flatten every bar to roughly full width.
+-  const scores = result?.options.map((o) => o.score) ?? [];
+-  const maxScore = scores.length ? Math.max(...scores) : 0;
+-  const minScore = scores.length ? Math.min(...scores) : 0;
++  // Pass/fail preferences that no clash-free option meets fully, so the
++  // disclaimer can say the miss is the courses' doing, not the planner's.
++  const unavoidable = useMemo(
++    () =>
++      new Set(
++        result
++          ? [...prefs].filter(
++              (p) => SHORTFALL_TEXT[p] && !validCombos.some((c) => prefMet(data, c, p) === true)
++            )
++          : []
++      ),
++    [result, prefs, validCombos, data]
++  );
+ 
+   return (
+     <div className="grid grid-cols-1 lg:grid-cols-[290px_minmax(0,1fr)] gap-5 items-start">
+       {/* ── Inputs ── */}
+       <div className="flex flex-col gap-4">
+         <section className="card p-4">
+-          <div className="flex items-center justify-between mb-3">
++          <div className="flex items-center justify-between mb-2">
+             <h2 className="text-xs font-semibold text-inkFaint uppercase tracking-wider">
+               Subjects
+             </h2>
+-            <span
+-              className={`text-xs font-mono font-semibold px-2 py-1 rounded-full ${
+-                usedCredits === 0
+-                  ? 'text-inkFaint bg-cream'
+-                  : usedCredits >= CREDIT_LIMIT
+-                  ? 'text-brand-800 bg-brand-50 border border-brand-100'
+-                  : 'text-inkSoft bg-cream'
+-              }`}
+-            >
+-              {usedCredits} / {CREDIT_LIMIT}
+-            </span>
++            <CreditBadge credits={usedCredits} budget={budget} />
+           </div>
++          <CreditHint credits={usedCredits} budget={budget} />
+ 
+           <div className="flex flex-col gap-1 max-h-[420px] overflow-y-auto -mx-1 px-1">
+             {lookups.subjects.map((subject) => {
+               const selected = subjects.has(subject);
+               const credits = lookups.creditsOf(subject);
+-              const wouldExceed = !selected && usedCredits + credits > CREDIT_LIMIT;
++              const capstone = isCapstone(subject);
++              const wouldExceed =
++                !selected && usedCredits + lookups.electiveCreditsOf(subject) > budget.max;
+ 
+               // Every section of this subject collides with something already
+               // chosen, so no clash-free timetable could include it. Blocked
+@@ -169,17 +178,19 @@ export default function SmartGenerator({
+                   ? `Clashes with ${blockers.map((b) => truncate(b, 28)).join(', ')}`
+                   : 'Clashes with your current selection'
+                 : wouldExceed
+-                ? 'Exceeds the credit limit'
++                ? `Exceeds your maximum of ${budget.max} elective credits`
+                 : null;
+ 
+               return (
+                 <button
+                   key={subject}
+                   onClick={() => toggleSubject(subject)}
+-                  disabled={disabled}
+-                  title={reason ?? undefined}
++                  disabled={disabled || capstone}
++                  title={capstone ? "Required for everyone, can't be removed" : reason ?? undefined}
+                   className={`flex items-start gap-2 text-left p-2 rounded-lg border transition ${
+-                    selected
++                    selected && capstone
++                      ? 'border-brand-700 bg-brand-50 cursor-default'
++                      : selected
+                       ? 'border-brand-700 bg-brand-50'
+                       : clashBlocked
+                       ? 'border-danger bg-danger-100 cursor-not-allowed'
+@@ -199,13 +210,18 @@ export default function SmartGenerator({
+                   >
+                     {selected ? '✓' : clashBlocked ? '!' : ''}
+                   </span>
+-                  <span className="min-w-0">
++                  <span className="min-w-0 flex-1">
+                     <span
+-                      className={`block text-[13px] font-semibold ${
++                      className={`flex items-center gap-1.5 text-[13px] font-semibold ${
+                         clashBlocked ? 'text-danger' : 'text-ink'
+                       }`}
+                     >
+                       {subject}
++                      {capstone && (
++                        <span className="text-inkFaint">
++                          <LockIcon size={12} />
++                        </span>
++                      )}
+                     </span>
+                     <span
+                       className={`block text-[11px] ${
+@@ -215,8 +231,8 @@ export default function SmartGenerator({
+                       {clashBlocked
+                         ? reason
+                         : `${(data.subject_sections[subject] ?? []).join(' / ')} · ${credits} cr${
+-                            wouldExceed ? ' · exceeds limit' : ''
+-                          }`}
++                            capstone ? ' · required for everyone' : ''
++                          }${wouldExceed ? ' · exceeds your credit range' : ''}`}
+                     </span>
+                   </span>
+                 </button>
+@@ -330,12 +346,7 @@ export default function SmartGenerator({
+               </div>
+             )}
+ 
+-            {result.options.map(({ combo, score }, index) => {
+-              const percent =
+-                maxScore === minScore
+-                  ? 100
+-                  : Math.round(((score - minScore) / (maxScore - minScore)) * 70 + 30);
+-
++            {result.options.map(({ combo }, index) => {
+               return (
+                 <article
+                   key={combo.join('|')}
+@@ -409,15 +420,30 @@ export default function SmartGenerator({
+                     </div>
+                   )}
+ 
+-                  <div className="flex items-center gap-2 mb-1">
+-                    <div className="flex-1 h-1.5 rounded-full bg-cream overflow-hidden">
+-                      <div
+-                        className="h-full rounded-full bg-brand-700"
+-                        style={{ width: `${percent}%` }}
+-                      />
+-                    </div>
+-                    <span className="text-[11px] font-mono text-inkFaint">{percent}%</span>
+-                  </div>
++                  {(() => {
++                    const misses = PREFERENCES.filter((p) => prefs.has(p.id)).flatMap((p) => {
++                      const s = prefShortfall(data, combo, p.id);
++                      const text = SHORTFALL_TEXT[p.id];
++                      return s && text ? [{ pref: p, text: text(s.days), codes: s.codes }] : [];
++                    });
++                    if (!misses.length) return null;
++                    return (
++                      <div className="mb-3 rounded-lg border border-gold-500 bg-gold-100 px-3 py-2 text-[11px] text-inkSoft">
++                        <div className="font-semibold text-gold-600">Not fully met</div>
++                        <ul className="mt-0.5 space-y-0.5">
++                          {misses.map((m) => (
++                            <li key={m.pref.id}>
++                              <span className="font-semibold text-ink">{m.pref.label}:</span> {m.text} (
++                              {m.codes.join(', ')}).
++                              {unavoidable.has(m.pref.id)
++                                ? ' None of the clash-free options for these courses avoids this completely.'
++                                : ''}
++                            </li>
++                          ))}
++                        </ul>
++                      </div>
++                    );
++                  })()}
+ 
+                   <button
+                     onClick={() => setOpenPreview(openPreview === index ? null : index)}
+diff --git a/app/planner/page.tsx b/app/planner/page.tsx
+index 31b19dd..7f9a8c3 100644
+--- a/app/planner/page.tsx
++++ b/app/planner/page.tsx
+@@ -35,13 +35,12 @@ export default async function PlannerPage() {
+   // Blocked here rather than just hidden from the nav (components/Sidebar.tsx's
+   // HIDDEN_FOR_MBA1) so a direct URL doesn't show MBA2's course/elective data either.
+   //
+-  // MBA2/Term V is ALSO blocked now, separately: Term V's own bidding cycle is done,
+-  // so the planner has nothing left to serve this batch this term either. This is a
+-  // manual, per-term toggle (see components/Sidebar.tsx's HIDDEN_FOR_MBA2) — expect
+-  // this condition to move to whichever cohort is current once Term VI starts, not
+-  // stay MBA2-specific forever.
+-  if (student?.cohort === 'MBA1' || student?.cohort === 'MBA2') {
+-    const isMba1 = student?.cohort === 'MBA1';
++  // MBA2 was blocked once Term V's bidding ended. It's open again for Term VI
++  // bidding. When Term VI bidding is done, block MBA2 again here and in
++  // components/Sidebar.tsx's HIDDEN_FOR_MBA2.
++  if (student?.cohort === 'MBA1') {
++    // Both messages kept so blocking MBA2 again only means widening the `if`.
++    const isMba1 = student.cohort === 'MBA1';
+     return (
+       <div className="flex flex-col md:flex-row min-h-screen">
+         <Sidebar batchLabel={student.batch_label} cohort={student.cohort} />
+diff --git a/app/planner/plannerLogic.ts b/app/planner/plannerLogic.ts
+index f717343..98f466c 100644
+--- a/app/planner/plannerLogic.ts
++++ b/app/planner/plannerLogic.ts
+@@ -14,7 +14,24 @@ import { detectClashes } from '@/lib/plannerTypes';
+ 
+ export { detectClashes };
+ 
+-export const CREDIT_LIMIT = 22;
++// ── CREDIT BUDGET ──────────────────────────────────────────────────────────
++// The elective range a student may pick, from the "Your Term VI credits" card
++// (lib/eapCredits.ts computeTerm6Electives). Until they fill it in, the cap is
++// the widest Term VI can be: 64 − (24 + 18 minimum for Terms IV–V) − 2 Capstone.
++export interface CreditBudget {
++  min: number;
++  max: number;
++  personal: boolean; // false = the fallback cap, not the student's own range
++}
++
++export const FALLBACK_BUDGET: CreditBudget = { min: 0, max: 20, personal: false };
++
++// Capstone is compulsory: both tabs keep it selected, first in the list, and
++// it can't be removed. Its 2 credits are already in the budget, so it never
++// counts toward the elective total. Its section can still be changed.
++export function isCapstone(subject: string): boolean {
++  return /capstone/i.test(subject);
++}
+ 
+ export type PrefId =
+   | 'no_9am'
+@@ -59,10 +76,15 @@ export type Lookups = {
+   codeToSubject: Record<string, string>;
+   colorOf: (subject: string) => [string, string, string];
+   creditsOf: (subject: string) => number;
++  electiveCreditsOf: (subject: string) => number; // 0 for Capstone (already counted)
++  required: string[];                       // always selected and can't be removed (Capstone)
+ };
+ 
+ export function buildLookups(data: PlannerData): Lookups {
+-  const subjects = Object.keys(data.subject_sections).sort();
++  // Required courses first, then alphabetical.
++  const subjects = Object.keys(data.subject_sections).sort(
++    (a, b) => Number(isCapstone(b)) - Number(isCapstone(a)) || (a < b ? -1 : a > b ? 1 : 0)
++  );
+ 
+   const colorIndex: Record<string, number> = {};
+   subjects.forEach((s, i) => (colorIndex[s] = i % PALETTE.length));
+@@ -72,14 +94,18 @@ export function buildLookups(data: PlannerData): Lookups {
+     codes.forEach((c) => (codeToSubject[c] = subject));
+   }
+ 
++  const creditsOf = (subject: string) => {
++    const first = data.subject_sections[subject]?.[0];
++    return (first && data.courses[first]?.credits) || 0;
++  };
++
+   return {
+     subjects,
+     codeToSubject,
+     colorOf: (subject) => PALETTE[colorIndex[subject] ?? 0],
+-    creditsOf: (subject) => {
+-      const first = data.subject_sections[subject]?.[0];
+-      return (first && data.courses[first]?.credits) || 0;
+-    },
++    creditsOf,
++    electiveCreditsOf: (subject) => (isCapstone(subject) ? 0 : creditsOf(subject)),
++    required: subjects.filter(isCapstone),
+   };
+ }
+ 
+@@ -165,7 +191,11 @@ export function scoreCombo(
+   }
+ 
+   if (prefs.has('even_dist')) {
++    // Every day of the week the term has counts, including ones with no class
++    // for this combo. Counting only busy days made a timetable piled onto two
++    // weekdays look perfectly even.
+     const byDow: Record<string, number> = {};
++    for (const day of data.timetable) byDow[day.day] = 0;
+     for (const { day, slots } of active) {
+       byDow[day.day] = (byDow[day.day] ?? 0) + slots.length;
+     }
+@@ -269,6 +299,47 @@ export function prefMet(
+   return null; // the remaining prefs are gradual, not pass/fail
+ }
+ 
++/**
++ * For a pass/fail preference a combination misses: how many days break it and
++ * which sections cause that. Null when the preference is met or is gradual.
++ */
++export function prefShortfall(
++  data: PlannerData,
++  combo: string[],
++  pref: PrefId
++): { days: number; codes: string[] } | null {
++  const codes = new Set(combo);
++  const culprits = new Set<string>();
++  let days = 0;
++
++  for (const day of data.timetable) {
++    let hit = false;
++    for (const [slot, entries] of Object.entries(day.slots)) {
++      const counts =
++        pref === 'no_9am' ? slot === 's1'
++        : pref === 'no_645pm' ? slot === 's6'
++        : pref === 'free_weekends' ? isWeekend(day.day)
++        : false;
++      if (!counts) continue;
++      for (const e of entries ?? []) {
++        if (codes.has(e.code)) {
++          culprits.add(e.code);
++          hit = true;
++        }
++      }
++    }
++    if (hit) days++;
++  }
++
++  return days ? { days, codes: combo.filter((c) => culprits.has(c)) } : null;
++}
++
++export const SHORTFALL_TEXT: Partial<Record<PrefId, (days: number) => string>> = {
++  no_9am: (n) => `${n} day${n === 1 ? '' : 's'} still ${n === 1 ? 'has' : 'have'} a 9:00 am class`,
++  no_645pm: (n) => `${n} day${n === 1 ? '' : 's'} still ${n === 1 ? 'has' : 'have'} a 6:45 pm class`,
++  free_weekends: (n) => `${n} weekend day${n === 1 ? '' : 's'} still ${n === 1 ? 'has' : 'have'} classes`,
++};
++
+ // ── FEASIBILITY ────────────────────────────────────────────────────────────
+ // A clash is inherently pairwise: two sections clash iff they share a slot on
+ // some day, and a combination is clash-free iff every pair in it is. So the
+diff --git a/components/Sidebar.tsx b/components/Sidebar.tsx
+index d825bdd..8e3a508 100644
+--- a/components/Sidebar.tsx
++++ b/components/Sidebar.tsx
+@@ -81,13 +81,12 @@ const NAV_ITEMS: NavItem[] = [
+ // never decided for it.
+ const HIDDEN_FOR_MBA1 = new Set(['/eap', '/planner']);
+ 
+-// MBA2/Term V-only hide, added once Term V's own elective bidding + planning cycle
+-// was done — Term Planner no longer serves this batch this term. This is a manual,
+-// per-term toggle (not a permanent per-batch rule): expect this to move to whichever
+-// href/cohort combination is current once Term VI starts, not stay MBA2-specific
+-// forever. SR Elections is deliberately NOT in this set — that stays visible for
+-// MBA2, just locked to its Results tab (see app/sr-elections/page.tsx).
+-const HIDDEN_FOR_MBA2 = new Set(['/planner']);
++// Manual per-term toggle for MBA2. Term Planner was hidden after Term V bidding and
++// is visible again for Term VI bidding; add '/planner' back here (and in
++// app/planner/page.tsx) once that's done. SR Elections is deliberately NOT in this
++// set — that stays visible for MBA2, just locked to its Results tab (see
++// app/sr-elections/page.tsx).
++const HIDDEN_FOR_MBA2 = new Set<string>([]);
+ 
+ const COLLAPSE_KEY = 'acad-sidebar-collapsed';
+ 
+diff --git a/data/termPlanner.json b/data/termPlanner.json
+index 359bb31..b487e7b 100644
+--- a/data/termPlanner.json
++++ b/data/termPlanner.json
+@@ -1,5 +1,5 @@
+ {
+-  "term": "Term V",
++  "term": "Term VI",
+   "sessions": [
+     {
+       "id": 1,
+@@ -33,3622 +33,3299 @@
+     }
+   ],
+   "courses": {
+-    "ASSAM": {
+-      "name": "Advanced Selling Skills and Management",
++    "ADM (A)": {
++      "name": "Advanced Digital Marketing",
+       "credits": 4,
+-      "instructor": "Prof. Gokul Kamath"
++      "instructor": "Prof. Atanu Ghosh"
+     },
+-    "AMIMC": {
+-      "name": "Advertising Management & Integrated Marketing Communication",
++    "ADM (B)": {
++      "name": "Advanced Digital Marketing",
+       "credits": 4,
+-      "instructor": "Prof. Arundhati Bhattacharyya"
++      "instructor": "Prof. Atanu Ghosh"
+     },
+-    "BAAI": {
+-      "name": "Business Applications of Artificial Intelligence",
+-      "credits": 4,
+-      "instructor": "Prof. Probal Majumdar (S1-S3, S8-S12, S19&S20) & Prof. Prantosh Banerjee (S4-S7, S13-S18, S19&S20)"
+-    },
+-    "CTO": {
+-      "name": "Competing through Operations",
+-      "credits": 4,
+-      "instructor": "Prof. Rahul Pandey"
++    "BECON (A)": {
++      "name": "Behavioral Economics",
++      "credits": 2,
++      "instructor": "Prof. Ashish Sachdeva"
+     },
+-    "CPM": {
+-      "name": "Contemporary Project Management",
+-      "credits": 4,
+-      "instructor": "Prof. Samir Biswas"
++    "BECON (B)": {
++      "name": "Behavioral Economics",
++      "credits": 2,
++      "instructor": "Prof. Ashish Sachdeva"
+     },
+-    "CME (A)": {
+-      "name": "Crafting Meaningful Experiences",
++    "BSBAS": {
++      "name": "Building Successful Brand Architecture & Systems",
+       "credits": 2,
+-      "instructor": "Prof. Amogh Kumbargeri"
++      "instructor": "Prof. Sachin Dingankar"
+     },
+-    "CME (B)": {
+-      "name": "Crafting Meaningful Experiences",
++    "B&M: D2C (A)": {
++      "name": "Building and Managing D2C Brands",
+       "credits": 2,
+-      "instructor": "Prof. Amogh Kumbargeri"
++      "instructor": "Prof. Madhuvanthi S"
+     },
+-    "CRM (A)": {
+-      "name": "Customer Relationship Management",
+-      "credits": 4,
+-      "instructor": "Prof. Nageshwar Rao"
++    "B&M: D2C (B)": {
++      "name": "Building and Managing D2C Brands",
++      "credits": 2,
++      "instructor": "Prof. Madhuvanthi S"
+     },
+-    "CRM (B)": {
+-      "name": "Customer Relationship Management",
++    "BFC": {
++      "name": "Business Forecasting",
+       "credits": 4,
+-      "instructor": "Prof. Nageshwar Rao"
++      "instructor": "Dr. Arindam Chaudhury"
+     },
+-    "FRM": {
+-      "name": "Financial Risk Management",
++    "CE (A)": {
++      "name": "Capstone Exercise",
+       "credits": 2,
+-      "instructor": "Prof. Deep Narayan Mukherjee"
++      "instructor": "TBD"
+     },
+-    "FINTECH (A)": {
+-      "name": "FINTECH",
+-      "credits": 4,
+-      "instructor": "Prof. Praloy Majumder (S1-S8) & Prof. Soumya Dasgupta (S9-S20)"
++    "CE (B)": {
++      "name": "Capstone Exercise",
++      "credits": 2,
++      "instructor": "TBD"
+     },
+-    "FINTECH (B)": {
+-      "name": "FINTECH",
+-      "credits": 4,
+-      "instructor": "Prof. Praloy Majumder (S1-S8) & Prof. Soumya Dasgupta (S9-S20)"
++    "CE (C)": {
++      "name": "Capstone Exercise",
++      "credits": 2,
++      "instructor": "TBD"
+     },
+-    "FT&IT": {
+-      "name": "Foreign Trade and Indirect Tax",
++    "CE (D)": {
++      "name": "Capstone Exercise",
+       "credits": 2,
+-      "instructor": "Prof. S Shanker and Prof. L Sridhar"
++      "instructor": "TBD"
+     },
+-    "IM": {
+-      "name": "Innovation Management",
+-      "credits": 4,
+-      "instructor": "Prof. Jijo Mathew"
++    "CE (E)": {
++      "name": "Capstone Exercise",
++      "credits": 2,
++      "instructor": "TBD"
+     },
+-    "IMC": {
+-      "name": "Introduction to Management Consulting - A practitioner's approach to solving client problems",
++    "DWV": {
++      "name": "Data Warehousing & Visualization",
+       "credits": 4,
+-      "instructor": "Prof. Arun CR"
++      "instructor": "Prof. M V Yugandhar"
+     },
+-    "MC": {
+-      "name": "Management Consulting",
++    "DPM": {
++      "name": "Digital Product Management",
+       "credits": 4,
+-      "instructor": "Prof. D. Ashok"
++      "instructor": "Prof. Srinivas Pingali"
+     },
+-    "MSW": {
+-      "name": "Marketing for Sustainable World",
++    "ERPS": {
++      "name": "ERP Systems: Technology Planning & Implementation",
+       "credits": 2,
+-      "instructor": "Prof. Arundhati Bhattacharyya"
++      "instructor": "Prof. V V Rao"
+     },
+-    "MACR": {
+-      "name": "Merger, Acquisition & Corporate Restructuring",
++    "FIS (A)": {
++      "name": "Fixed Income Securities",
+       "credits": 4,
+-      "instructor": "Prof. N Viswanathan"
++      "instructor": "Prof. Ramesh Patibanda"
+     },
+-    "MSAIC (A)": {
+-      "name": "Multi-Sectoral Analysis in Indian Context",
+-      "credits": 2,
+-      "instructor": "Prof. Venkat K."
++    "FIS (B)": {
++      "name": "Fixed Income Securities",
++      "credits": 4,
++      "instructor": "Prof. Ramesh Patibanda"
+     },
+-    "MSAIC (B)": {
+-      "name": "Multi-Sectoral Analysis in Indian Context",
++    "FTM": {
++      "name": "Forex and Treasury Management",
+       "credits": 2,
+-      "instructor": "Prof. Venkat K."
++      "instructor": "Prof. Satish Krishnan"
+     },
+-    "NGO": {
+-      "name": "Negotiations",
++    "GTA (A)": {
++      "name": "Game Theory Applications",
+       "credits": 4,
+-      "instructor": "Prof. Jay Uparna"
++      "instructor": "Prof. Ashish Sachdeva & Prof. Dhritiman Gupta"
+     },
+-    "ReM (A)": {
+-      "name": "Retail Management",
++    "GTA (B)": {
++      "name": "Game Theory Applications",
+       "credits": 4,
+-      "instructor": "Prof. K. Dasaratharaman (S1-S10) & Prof. Venkat K. (S11-S20)"
++      "instructor": "Prof. Ashish Sachdeva & Prof. Dhritiman Gupta"
++    },
++    "HF": {
++      "name": "Hedge Funds - History, Strategies and Market Practices",
++      "credits": 2,
++      "instructor": "Prof. Saurabh Saraswat"
++    },
++    "ICA": {
++      "name": "Industry & Competitor Analysis",
++      "credits": 2,
++      "instructor": "Prof. Sai Prakash Iyer"
+     },
+-    "ReM (B)": {
+-      "name": "Retail Management",
++    "IMS": {
++      "name": "International Marketing Strategy",
+       "credits": 4,
+-      "instructor": "Prof. K. Dasaratharaman (S1-S10) & Prof. Venkat K. (S11-S20)"
++      "instructor": "Prof. C P Joshi"
+     },
+-    "RuM": {
+-      "name": "Rural Marketing",
++    "LWDE:IS": {
++      "name": "Leadership Wisdom for Decision Excellence: Insights from Scriptures",
+       "credits": 2,
+-      "instructor": "Prof. Sanal Kumar"
++      "instructor": "Prof. Pawan Kumar Singh"
++    },
++    "LGS": {
++      "name": "Logistics and Supply Chain Analytics",
++      "credits": 4,
++      "instructor": "Prof. Rahul Pandey"
+     },
+-    "SL": {
+-      "name": "Strategic Leadership",
++    "M&S": {
++      "name": "Marketing & Society",
+       "credits": 2,
+-      "instructor": "Prof. Shaleen Gopal"
++      "instructor": "Prof. Ankur Kapoor"
+     },
+-    "SDSCM": {
+-      "name": "Strategic Digital Supply Chain Management",
++    "MA": {
++      "name": "Marketing Analytics",
+       "credits": 4,
+-      "instructor": "Prof. Avijit Raychaudhuri"
++      "instructor": "Prof. Prantosh Banerjee"
+     },
+-    "ToC": {
+-      "name": "Theory of Constraint",
++    "MPBS": {
++      "name": "Multi-sided Platform Business Strategy",
+       "credits": 2,
+-      "instructor": "Prof. R Raghavendra Ravi"
++      "instructor": "Prof. Sai Prakash Iyer"
++    },
++    "SF": {
++      "name": "Sustainable Finance",
++      "credits": 2,
++      "instructor": "Prof. Jitendra Aswani"
+     }
+   },
+   "subject_sections": {
+-    "Advanced Selling Skills and Management": [
+-      "ASSAM"
++    "Advanced Digital Marketing": [
++      "ADM (A)",
++      "ADM (B)"
+     ],
+-    "Advertising Management & Integrated Marketing Communication": [
+-      "AMIMC"
++    "Behavioral Economics": [
++      "BECON (A)",
++      "BECON (B)"
+     ],
+-    "Business Applications of Artificial Intelligence": [
+-      "BAAI"
++    "Building Successful Brand Architecture & Systems": [
++      "BSBAS"
+     ],
+-    "Competing through Operations": [
+-      "CTO"
++    "Building and Managing D2C Brands": [
++      "B&M: D2C (A)",
++      "B&M: D2C (B)"
+     ],
+-    "Contemporary Project Management": [
+-      "CPM"
++    "Business Forecasting": [
++      "BFC"
+     ],
+-    "Crafting Meaningful Experiences": [
+-      "CME (A)",
+-      "CME (B)"
++    "Capstone Exercise": [
++      "CE (A)",
++      "CE (B)",
++      "CE (C)",
++      "CE (D)",
++      "CE (E)"
+     ],
+-    "Customer Relationship Management": [
+-      "CRM (A)",
+-      "CRM (B)"
++    "Data Warehousing & Visualization": [
++      "DWV"
+     ],
+-    "Financial Risk Management": [
+-      "FRM"
++    "Digital Product Management": [
++      "DPM"
+     ],
+-    "FINTECH": [
+-      "FINTECH (A)",
+-      "FINTECH (B)"
++    "ERP Systems: Technology Planning & Implementation": [
++      "ERPS"
+     ],
+-    "Foreign Trade and Indirect Tax": [
+-      "FT&IT"
++    "Fixed Income Securities": [
++      "FIS (A)",
++      "FIS (B)"
+     ],
+-    "Innovation Management": [
+-      "IM"
++    "Forex and Treasury Management": [
++      "FTM"
+     ],
+-    "Introduction to Management Consulting - A practitioner's approach to solving client problems": [
+-      "IMC"
++    "Game Theory Applications": [
++      "GTA (A)",
++      "GTA (B)"
+     ],
+-    "Management Consulting": [
+-      "MC"
++    "Hedge Funds - History, Strategies and Market Practices": [
++      "HF"
+     ],
+-    "Marketing for Sustainable World": [
+-      "MSW"
++    "Industry & Competitor Analysis": [
++      "ICA"
+     ],
+-    "Merger, Acquisition & Corporate Restructuring": [
+-      "MACR"
++    "International Marketing Strategy": [
++      "IMS"
+     ],
+-    "Multi-Sectoral Analysis in Indian Context": [
+-      "MSAIC (A)",
+-      "MSAIC (B)"
++    "Leadership Wisdom for Decision Excellence: Insights from Scriptures": [
++      "LWDE:IS"
+     ],
+-    "Negotiations": [
+-      "NGO"
++    "Logistics and Supply Chain Analytics": [
++      "LGS"
+     ],
+-    "Retail Management": [
+-      "ReM (A)",
+-      "ReM (B)"
++    "Marketing & Society": [
++      "M&S"
+     ],
+-    "Rural Marketing": [
+-      "RuM"
++    "Marketing Analytics": [
++      "MA"
+     ],
+-    "Strategic Leadership": [
+-      "SL"
++    "Multi-sided Platform Business Strategy": [
++      "MPBS"
+     ],
+-    "Strategic Digital Supply Chain Management": [
+-      "SDSCM"
+-    ],
+-    "Theory of Constraint": [
+-      "ToC"
++    "Sustainable Finance": [
++      "SF"
+     ]
+   },
+   "timetable": [
+     {
+-      "date": "2026-09-13",
+-      "date_num": 13,
+-      "month": "Sep '26",
++      "date": "2026-12-20",
++      "date_num": 20,
++      "month": "Dec '26",
+       "week": "",
+       "day": "Sun",
+       "slots": {}
+     },
+     {
+-      "date": "2026-09-14",
+-      "date_num": 14,
+-      "month": "Sep '26",
+-      "week": "",
++      "date": "2026-12-21",
++      "date_num": 21,
++      "month": "Dec '26",
++      "week": "W-1",
+       "day": "Mon",
+       "slots": {
+-        "s1": [
++        "s2": [
++          {
++            "code": "BECON (B)",
++            "session_num": 1
++          }
++        ],
++        "s3": [
+           {
+-            "code": "IMC",
++            "code": "GTA (A)",
+             "session_num": 1
+           },
+           {
+-            "code": "MSW",
++            "code": "GTA (B)",
+             "session_num": 1
+           }
+         ],
+-        "s2": [
++        "s4": [
+           {
+-            "code": "NGO",
++            "code": "BECON (A)",
+             "session_num": 1
+           },
+           {
+-            "code": "SDSCM",
++            "code": "MA",
+             "session_num": 1
+           }
+         ],
+-        "s3": [
++        "s5": [
+           {
+-            "code": "NGO",
++            "code": "MA",
+             "session_num": 2
+           }
+-        ],
+-        "s4": [
+-          {
+-            "code": "CPM",
+-            "session_num": 1
+-          }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-15",
+-      "date_num": 15,
+-      "month": "Sep '26",
++      "date": "2026-12-22",
++      "date_num": 22,
++      "month": "Dec '26",
+       "week": "W-1",
+       "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 1
++            "code": "MA",
++            "session_num": 3
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
++            "code": "M&S",
+             "session_num": 1
+-          },
++          }
++        ],
++        "s3": [
+           {
+-            "code": "MACR",
+-            "session_num": 1
++            "code": "MA",
++            "session_num": 4
+           }
+         ],
+-        "s4": [
++        "s5": [
+           {
+-            "code": "SL",
++            "code": "ERPS",
+             "session_num": 1
+           }
+         ],
+         "s6": [
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 1
++            "code": "ERPS",
++            "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-16",
+-      "date_num": 16,
+-      "month": "Sep '26",
++      "date": "2026-12-23",
++      "date_num": 23,
++      "month": "Dec '26",
+       "week": "W-1",
+       "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 1
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 2
+-          },
+-          {
+-            "code": "MSW",
+-            "session_num": 2
++            "code": "MA",
++            "session_num": 5
+           }
+         ],
+         "s2": [
+           {
+-            "code": "SDSCM",
++            "code": "BECON (B)",
+             "session_num": 2
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 1
+-          },
+-          {
+-            "code": "CME (B)",
+-            "session_num": 1
+-          }
+-        ],
+-        "s4": [
+-          {
+-            "code": "CPM",
+-            "session_num": 2
+-          }
+-        ],
+-        "s5": [
+-          {
+-            "code": "MSAIC (B)",
+-            "session_num": 1
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-09-17",
+-      "date_num": 17,
+-      "month": "Sep '26",
+-      "week": "W-1",
+-      "day": "Thu",
+-      "slots": {
+-        "s1": [
+-          {
+-            "code": "MSAIC (B)",
+-            "session_num": 2
+-          },
+-          {
+-            "code": "IM",
+-            "session_num": 2
+-          }
+-        ],
+-        "s2": [
+-          {
+-            "code": "AMIMC",
++            "code": "GTA (A)",
+             "session_num": 2
+           },
+           {
+-            "code": "MACR",
+-            "session_num": 2
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "MSAIC (A)",
++            "code": "GTA (B)",
+             "session_num": 2
+           }
+         ],
+         "s4": [
+           {
+-            "code": "SL",
++            "code": "BECON (A)",
+             "session_num": 2
+           }
+         ],
+         "s5": [
+           {
+-            "code": "MSAIC (B)",
++            "code": "ERPS",
+             "session_num": 3
+           }
++        ],
++        "s6": [
++          {
++            "code": "ERPS",
++            "session_num": 4
++          }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-18",
+-      "date_num": 18,
+-      "month": "Sep '26",
++      "date": "2026-12-24",
++      "date_num": 24,
++      "month": "Dec '26",
+       "week": "W-1",
+-      "day": "Fri",
++      "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 3
++            "code": "ADM (B)",
++            "session_num": 1
+           }
+         ],
+         "s2": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 4
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "IMC",
+-            "session_num": 0
+-          }
+-        ],
+-        "s4": [
++            "code": "ADM (B)",
++            "session_num": 2
++          },
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 4
++            "code": "FIS (B)",
++            "session_num": 1
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
++            "code": "ADM (A)",
+             "session_num": 1
+           },
+           {
+-            "code": "FINTECH (A)",
++            "code": "FIS (A)",
+             "session_num": 1
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (A)",
++            "code": "ADM (A)",
+             "session_num": 2
+           },
+           {
+-            "code": "FINTECH (A)",
++            "code": "FIS (A)",
+             "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-19",
+-      "date_num": 19,
+-      "month": "Sep '26",
++      "date": "2026-12-25",
++      "date_num": 25,
++      "month": "Dec '26",
++      "week": "W-1",
++      "day": "Fri",
++      "slots": {}
++    },
++    {
++      "date": "2026-12-26",
++      "date_num": 26,
++      "month": "Dec '26",
+       "week": "W-1",
+       "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 5
++            "code": "ADM (B)",
++            "session_num": 3
++          },
++          {
++            "code": "FIS (B)",
++            "session_num": 2
+           }
+         ],
+         "s2": [
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 5
++            "code": "ADM (B)",
++            "session_num": 4
++          },
++          {
++            "code": "FIS (B)",
++            "session_num": 3
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
++            "code": "BFC",
++            "session_num": 1
++          }
++        ],
++        "s4": [
++          {
++            "code": "BFC",
+             "session_num": 2
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 1
++            "code": "ADM (A)",
++            "session_num": 3
+           },
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 1
++            "code": "FIS (A)",
++            "session_num": 3
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 2
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 2
++            "code": "ADM (A)",
++            "session_num": 4
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-20",
+-      "date_num": 20,
+-      "month": "Sep '26",
++      "date": "2026-12-27",
++      "date_num": 27,
++      "month": "Dec '26",
+       "week": "W-1",
+       "day": "Sun",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 3
++            "code": "ADM (B)",
++            "session_num": 5
+           },
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 3
++            "code": "FIS (B)",
++            "session_num": 4
+           }
+         ],
+         "s2": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 3
++            "code": "ADM (A)",
++            "session_num": 5
+           },
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 3
++            "code": "FIS (A)",
++            "session_num": 4
+           }
+         ],
+         "s3": [
+           {
+-            "code": "IMC",
++            "code": "BFC",
+             "session_num": 3
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CRM (A)",
++            "code": "BFC",
+             "session_num": 4
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 4
++            "code": "FIS (B)",
++            "session_num": 5
++          }
++        ],
++        "s6": [
++          {
++            "code": "FIS (A)",
++            "session_num": 5
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-21",
+-      "date_num": 21,
+-      "month": "Sep '26",
++      "date": "2026-12-28",
++      "date_num": 28,
++      "month": "Dec '26",
+       "week": "W-1",
+       "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 2
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 4
+-          },
+-          {
+-            "code": "MSW",
+-            "session_num": 3
++            "code": "FIS (B)",
++            "session_num": 6
+           }
+         ],
+         "s2": [
+           {
+-            "code": "IMC",
+-            "session_num": 5
++            "code": "BECON (B)",
++            "session_num": 3
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
++            "code": "GTA (A)",
+             "session_num": 3
+           },
+           {
+-            "code": "CME (B)",
+-            "session_num": 2
++            "code": "GTA (B)",
++            "session_num": 3
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
++            "code": "BECON (A)",
+             "session_num": 3
++          },
++          {
++            "code": "FIS (A)",
++            "session_num": 6
+           }
+         ],
+         "s5": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 3
++            "code": "FTM",
++            "session_num": 1
+           }
+         ],
+         "s6": [
+           {
+-            "code": "BAAI",
+-            "session_num": 4
++            "code": "FTM",
++            "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-22",
+-      "date_num": 22,
+-      "month": "Sep '26",
++      "date": "2026-12-29",
++      "date_num": 29,
++      "month": "Dec '26",
+       "week": "W-2",
+       "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 3
+-          }
+-        ],
+-        "s2": [
+-          {
+-            "code": "AMIMC",
+-            "session_num": 3
++            "code": "ERPS",
++            "session_num": 5
+           },
+           {
+-            "code": "MACR",
++            "code": "FTM",
+             "session_num": 3
+           }
+         ],
+-        "s3": [
++        "s2": [
+           {
+-            "code": "BAAI",
+-            "session_num": 5
+-          }
+-        ],
+-        "s4": [
++            "code": "ERPS",
++            "session_num": 6
++          },
+           {
+-            "code": "SL",
+-            "session_num": 3
++            "code": "FTM",
++            "session_num": 4
+           }
+         ],
+-        "s5": [
++        "s6": [
+           {
+-            "code": "BAAI",
+-            "session_num": 6
++            "code": "DWV",
++            "session_num": 1
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-23",
+-      "date_num": 23,
+-      "month": "Sep '26",
++      "date": "2026-12-30",
++      "date_num": 30,
++      "month": "Dec '26",
+       "week": "W-2",
+       "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 3
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "MSW",
+-            "session_num": 4
++            "code": "ERPS",
++            "session_num": 7
+           }
+         ],
+         "s2": [
+           {
+-            "code": "SDSCM",
++            "code": "BECON (B)",
+             "session_num": 4
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 7
++            "code": "GTA (A)",
++            "session_num": 4
+           },
+           {
+-            "code": "CME (B)",
+-            "session_num": 3
++            "code": "GTA (B)",
++            "session_num": 4
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
+-            "session_num": 4
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-09-24",
+-      "date_num": 24,
+-      "month": "Sep '26",
+-      "week": "W-2",
+-      "day": "Thu",
+-      "slots": {
+-        "s1": [
+-          {
+-            "code": "IM",
++            "code": "BECON (A)",
+             "session_num": 4
++          },
++          {
++            "code": "MA",
++            "session_num": 6
+           }
+         ],
+-        "s2": [
++        "s5": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 4
++            "code": "DWV",
++            "session_num": 2
+           },
+           {
+-            "code": "MACR",
+-            "session_num": 4
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "ASSAM",
++            "code": "HF",
+             "session_num": 1
+           }
+         ],
+-        "s4": [
++        "s6": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 1
++            "code": "DWV",
++            "session_num": 3
+           },
+           {
+-            "code": "SL",
+-            "session_num": 4
+-          }
+-        ],
+-        "s5": [
+-          {
+-            "code": "FT&IT",
+-            "session_num": 2
+-          }
+-        ],
+-        "s6": [
+-          {
+-            "code": "ASSAM",
++            "code": "HF",
+             "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-25",
+-      "date_num": 25,
+-      "month": "Sep '26",
++      "date": "2026-12-31",
++      "date_num": 31,
++      "month": "Dec '26",
+       "week": "W-2",
+-      "day": "Fri",
++      "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "FT&IT",
++            "code": "DWV",
++            "session_num": 4
++          },
++          {
++            "code": "HF",
+             "session_num": 3
+           }
+         ],
+         "s2": [
+           {
+-            "code": "FT&IT",
++            "code": "DWV",
++            "session_num": 5
++          },
++          {
++            "code": "HF",
+             "session_num": 4
+           }
+         ],
+         "s3": [
+           {
+-            "code": "IMC",
+-            "session_num": 0
++            "code": "MA",
++            "session_num": 7
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 3
+-          }
+-        ],
+-        "s5": [
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 4
+-          }
+-        ],
+-        "s6": [
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 5
++            "code": "MA",
++            "session_num": 8
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-26",
+-      "date_num": 26,
+-      "month": "Sep '26",
++      "date": "2027-01-01",
++      "date_num": 1,
++      "month": "Jan '27",
+       "week": "W-2",
+-      "day": "Sat",
++      "day": "Fri",
+       "slots": {
+-        "s2": [
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 4
+-          }
+-        ],
+         "s3": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 5
++            "code": "MA",
++            "session_num": 9
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 4
++            "code": "MA",
++            "session_num": 10
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ASSAM",
++            "code": "BFC",
+             "session_num": 5
+           }
++        ],
++        "s6": [
++          {
++            "code": "BFC",
++            "session_num": 6
++          }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-27",
+-      "date_num": 27,
+-      "month": "Sep '26",
++      "date": "2027-01-02",
++      "date_num": 2,
++      "month": "Jan '27",
++      "week": "W-2",
++      "day": "Sat",
++      "slots": {}
++    },
++    {
++      "date": "2027-01-03",
++      "date_num": 3,
++      "month": "Jan '27",
+       "week": "W-2",
+       "day": "Sun",
+       "slots": {
+         "s1": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 6
++            "code": "BFC",
++            "session_num": 7
+           }
+         ],
+         "s2": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 6
++            "code": "BFC",
++            "session_num": 8
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 1
+-          }
+-        ],
+-        "s6": [
+-          {
+-            "code": "ReM (B)",
++            "code": "LGS",
+             "session_num": 1
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-28",
+-      "date_num": 28,
+-      "month": "Sep '26",
++      "date": "2027-01-04",
++      "date_num": 4,
++      "month": "Jan '27",
+       "week": "W-2",
+       "day": "Mon",
+       "slots": {
+-        "s1": [
+-          {
+-            "code": "CME (A)",
+-            "session_num": 4
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 7
+-          },
+-          {
+-            "code": "MSW",
+-            "session_num": 5
+-          }
+-        ],
+         "s2": [
+           {
+-            "code": "NGO",
+-            "session_num": 3
+-          },
+-          {
+-            "code": "SDSCM",
++            "code": "BECON (B)",
+             "session_num": 5
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CME (B)",
+-            "session_num": 4
++            "code": "GTA (A)",
++            "session_num": 5
+           },
+           {
+-            "code": "NGO",
+-            "session_num": 4
++            "code": "GTA (B)",
++            "session_num": 5
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
++            "code": "BECON (A)",
+             "session_num": 5
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (B)",
++            "code": "LGS",
+             "session_num": 2
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 2
++            "code": "LGS",
++            "session_num": 3
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-29",
+-      "date_num": 29,
+-      "month": "Sep '26",
++      "date": "2027-01-05",
++      "date_num": 5,
++      "month": "Jan '27",
+       "week": "W-3",
+       "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "IM",
+-            "session_num": 5
++            "code": "LGS",
++            "session_num": 4
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 5
+-          },
+-          {
+-            "code": "MACR",
++            "code": "LGS",
+             "session_num": 5
+           }
+         ],
+-        "s3": [
+-          {
+-            "code": "MSAIC (A)",
+-            "session_num": 6
+-          }
+-        ],
+         "s4": [
+           {
+-            "code": "SL",
+-            "session_num": 5
++            "code": "CE (A)",
++            "session_num": 1
++          },
++          {
++            "code": "CE (B)",
++            "session_num": 1
++          },
++          {
++            "code": "CE (C)",
++            "session_num": 1
++          },
++          {
++            "code": "CE (D)",
++            "session_num": 1
++          },
++          {
++            "code": "CE (E)",
++            "session_num": 1
+           }
+         ],
+         "s5": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 7
++            "code": "ERPS",
++            "session_num": 8
+           },
+           {
+-            "code": "ReM (B)",
+-            "session_num": 3
++            "code": "FTM",
++            "session_num": 5
+           }
+         ],
+         "s6": [
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 7
++            "code": "ERPS",
++            "session_num": 9
+           },
+           {
+-            "code": "ReM (A)",
+-            "session_num": 3
++            "code": "FTM",
++            "session_num": 6
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-09-30",
+-      "date_num": 30,
+-      "month": "Sep '26",
++      "date": "2027-01-06",
++      "date_num": 6,
++      "month": "Jan '27",
+       "week": "W-3",
+       "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 5
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 8
++            "code": "ERPS",
++            "session_num": 10
+           },
+           {
+-            "code": "MSW",
+-            "session_num": 6
++            "code": "FTM",
++            "session_num": 7
+           }
+         ],
+         "s2": [
+           {
+-            "code": "SDSCM",
++            "code": "BECON (B)",
+             "session_num": 6
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 8
++            "code": "GTA (A)",
++            "session_num": 6
+           },
+           {
+-            "code": "CME (B)",
+-            "session_num": 5
++            "code": "GTA (B)",
++            "session_num": 6
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
++            "code": "BECON (A)",
+             "session_num": 6
+           }
+         ],
+         "s5": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 8
+-          },
+-          {
+-            "code": "ReM (B)",
+-            "session_num": 4
++            "code": "ADM (B)",
++            "session_num": 6
+           }
+         ],
+         "s6": [
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 8
+-          },
+-          {
+-            "code": "ReM (A)",
+-            "session_num": 4
++            "code": "ADM (B)",
++            "session_num": 7
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-01",
+-      "date_num": 1,
+-      "month": "Oct '26",
++      "date": "2027-01-07",
++      "date_num": 7,
++      "month": "Jan '27",
+       "week": "W-3",
+       "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 9
+-          },
+-          {
+-            "code": "IM",
++            "code": "ADM (A)",
+             "session_num": 6
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "MACR",
+-            "session_num": 6
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "MSAIC (A)",
+-            "session_num": 9
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 0
+-          }
+-        ],
+-        "s4": [
+-          {
+-            "code": "SL",
+-            "session_num": 6
++            "code": "ADM (A)",
++            "session_num": 7
+           }
+         ],
+         "s5": [
+           {
+-            "code": "MSAIC (A)",
+-            "session_num": 10
++            "code": "ADM (B)",
++            "session_num": 8
+           },
+           {
+-            "code": "ReM (A)",
+-            "session_num": 5
++            "code": "LWDE:IS",
++            "session_num": 1
+           }
+         ],
+         "s6": [
+           {
+-            "code": "MSAIC (B)",
+-            "session_num": 10
++            "code": "ADM (B)",
++            "session_num": 9
+           },
+           {
+-            "code": "ReM (B)",
+-            "session_num": 5
++            "code": "LWDE:IS",
++            "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-02",
+-      "date_num": 2,
+-      "month": "Oct '26",
++      "date": "2027-01-08",
++      "date_num": 8,
++      "month": "Jan '27",
+       "week": "W-3",
+       "day": "Fri",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-03",
+-      "date_num": 3,
+-      "month": "Oct '26",
+-      "week": "W-3",
+-      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 5
++            "code": "LWDE:IS",
++            "session_num": 3
+           }
+         ],
+         "s2": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 5
+-          },
+-          {
+-            "code": "CTO",
+-            "session_num": 1
++            "code": "LWDE:IS",
++            "session_num": 4
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 9
++            "code": "MA",
++            "session_num": 11
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "CTO",
+-            "session_num": 2
++            "code": "MA",
++            "session_num": 12
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 7
++            "code": "ADM (A)",
++            "session_num": 8
+           }
+         ],
+         "s6": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 8
++            "code": "ADM (A)",
++            "session_num": 9
++          },
++          {
++            "code": "BFC",
++            "session_num": 9
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-04",
+-      "date_num": 4,
+-      "month": "Oct '26",
++      "date": "2027-01-09",
++      "date_num": 9,
++      "month": "Jan '27",
+       "week": "W-3",
+-      "day": "Sun",
++      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 7
++            "code": "ADM (B)",
++            "session_num": 10
++          },
++          {
++            "code": "LWDE:IS",
++            "session_num": 5
+           }
+         ],
+         "s2": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 7
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 7
++            "code": "ADM (A)",
++            "session_num": 10
+           }
+         ],
+         "s3": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 8
++            "code": "MA",
++            "session_num": 13
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CTO",
+-            "session_num": 3
++            "code": "MA",
++            "session_num": 14
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 8
+-          },
+-          {
+-            "code": "CTO",
+-            "session_num": 4
++            "code": "BFC",
++            "session_num": 10
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 8
++            "code": "BFC",
++            "session_num": 11
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-05",
+-      "date_num": 5,
+-      "month": "Oct '26",
+-      "week": "W-3",
+-      "day": "Mon",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-06",
+-      "date_num": 6,
+-      "month": "Oct '26",
+-      "week": "W-4",
+-      "day": "Tue",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-07",
+-      "date_num": 7,
+-      "month": "Oct '26",
+-      "week": "W-4",
+-      "day": "Wed",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-08",
+-      "date_num": 8,
+-      "month": "Oct '26",
+-      "week": "W-4",
+-      "day": "Thu",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-09",
+-      "date_num": 9,
+-      "month": "Oct '26",
+-      "week": "W-4",
+-      "day": "Fri",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-10",
++      "date": "2027-01-10",
+       "date_num": 10,
+-      "month": "Oct '26",
+-      "week": "W-4",
+-      "day": "Sat",
++      "month": "Jan '27",
++      "week": "W-3",
++      "day": "Sun",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MSW",
+-            "session_num": 7
++            "code": "MA",
++            "session_num": 15
++          }
++        ],
++        "s2": [
++          {
++            "code": "BFC",
++            "session_num": 12
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 10
++            "code": "BFC",
++            "session_num": 13
++          }
++        ],
++        "s5": [
++          {
++            "code": "DWV",
++            "session_num": 6
++          },
++          {
++            "code": "HF",
++            "session_num": 5
+           }
+         ],
+         "s6": [
+           {
+-            "code": "RuM",
+-            "session_num": 1
++            "code": "DWV",
++            "session_num": 7
++          },
++          {
++            "code": "HF",
++            "session_num": 6
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-11",
++      "date": "2027-01-11",
+       "date_num": 11,
+-      "month": "Oct '26",
+-      "week": "W-4",
+-      "day": "Sun",
++      "month": "Jan '27",
++      "week": "W-3",
++      "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MSW",
+-            "session_num": 8
++            "code": "BFC",
++            "session_num": 14
++          }
++        ],
++        "s2": [
++          {
++            "code": "BECON (B)",
++            "session_num": 7
+           }
+         ],
+         "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 11
++            "code": "GTA (A)",
++            "session_num": 7
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 7
+           }
+         ],
+         "s4": [
+           {
+-            "code": "RuM",
+-            "session_num": 2
++            "code": "BECON (A)",
++            "session_num": 7
+           }
+         ],
+         "s5": [
+           {
+-            "code": "RuM",
+-            "session_num": 3
++            "code": "DWV",
++            "session_num": 8
++          },
++          {
++            "code": "HF",
++            "session_num": 7
++          }
++        ],
++        "s6": [
++          {
++            "code": "FTM",
++            "session_num": 8
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-12",
++      "date": "2027-01-12",
+       "date_num": 12,
+-      "month": "Oct '26",
++      "month": "Jan '27",
+       "week": "W-4",
+-      "day": "Mon",
++      "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 9
+-          },
+-          {
+-            "code": "MSW",
++            "code": "DWV",
+             "session_num": 9
+           }
+         ],
+         "s2": [
+           {
+-            "code": "NGO",
+-            "session_num": 7
+-          },
+-          {
+-            "code": "SDSCM",
+-            "session_num": 7
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "CME (B)",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "NGO",
+-            "session_num": 8
+-          }
+-        ],
+-        "s4": [
+-          {
+-            "code": "CPM",
+-            "session_num": 7
++            "code": "DWV",
++            "session_num": 10
+           }
+         ],
+         "s5": [
+           {
+-            "code": "RuM",
+-            "session_num": 4
++            "code": "FTM",
++            "session_num": 9
+           }
+         ],
+         "s6": [
+           {
+-            "code": "RuM",
+-            "session_num": 5
++            "code": "FTM",
++            "session_num": 10
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-13",
++      "date": "2027-01-13",
+       "date_num": 13,
+-      "month": "Oct '26",
+-      "week": "W-5",
+-      "day": "Tue",
++      "month": "Jan '27",
++      "week": "W-4",
++      "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 7
++            "code": "CE (A)",
++            "session_num": 2
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 7
+-          },
+-          {
+-            "code": "MACR",
+-            "session_num": 7
++            "code": "BECON (B)",
++            "session_num": 8
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 6
++            "code": "GTA (A)",
++            "session_num": 8
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 8
+           }
+         ],
+         "s4": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 5
+-          },
+-          {
+-            "code": "SL",
+-            "session_num": 7
++            "code": "BECON (A)",
++            "session_num": 8
+           }
+         ],
+         "s5": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 9
++            "code": "CE (B)",
++            "session_num": 2
+           }
+         ],
+         "s6": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 10
++            "code": "CE (C)",
++            "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-14",
++      "date": "2027-01-14",
+       "date_num": 14,
+-      "month": "Oct '26",
+-      "week": "W-5",
+-      "day": "Wed",
++      "month": "Jan '27",
++      "week": "W-4",
++      "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
++            "code": "FIS (A)",
+             "session_num": 7
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 10
+-          },
+-          {
+-            "code": "MSW",
+-            "session_num": 10
+           }
+         ],
+         "s2": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 8
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "BAAI",
+-            "session_num": 12
+-          },
+-          {
+-            "code": "CME (B)",
++            "code": "FIS (B)",
+             "session_num": 7
+           }
+         ],
+-        "s4": [
+-          {
+-            "code": "CPM",
+-            "session_num": 8
+-          }
+-        ],
+         "s5": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 9
++            "code": "CE (D)",
++            "session_num": 2
+           },
+           {
+-            "code": "ToC",
++            "code": "DPM",
+             "session_num": 1
+           }
+         ],
+         "s6": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 10
++            "code": "CE (E)",
++            "session_num": 2
+           },
+           {
+-            "code": "ToC",
++            "code": "DPM",
+             "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-15",
++      "date": "2027-01-15",
+       "date_num": 15,
+-      "month": "Oct '26",
+-      "week": "W-5",
+-      "day": "Thu",
++      "month": "Jan '27",
++      "week": "W-4",
++      "day": "Fri",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 8
++            "code": "IMS",
++            "session_num": 1
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 8
+-          },
+-          {
+-            "code": "MACR",
++            "code": "FIS (A)",
+             "session_num": 8
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 7
++            "code": "FIS (B)",
++            "session_num": 8
+           }
+         ],
+         "s4": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 6
+-          },
+-          {
+-            "code": "SL",
+-            "session_num": 8
++            "code": "IMS",
++            "session_num": 2
+           }
+         ],
+         "s5": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 11
++            "code": "CE (D)",
++            "session_num": 3
+           },
+           {
+-            "code": "ToC",
++            "code": "DPM",
+             "session_num": 3
+           }
+         ],
+         "s6": [
+           {
+-            "code": "MC",
+-            "session_num": 1
++            "code": "CE (E)",
++            "session_num": 3
++          },
++          {
++            "code": "DPM",
++            "session_num": 4
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-16",
++      "date": "2027-01-16",
+       "date_num": 16,
+-      "month": "Oct '26",
+-      "week": "W-5",
+-      "day": "Fri",
++      "month": "Jan '27",
++      "week": "W-4",
++      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 11
++            "code": "CE (A)",
++            "session_num": 3
+           }
+         ],
+         "s2": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 7
++            "code": "CE (B)",
++            "session_num": 3
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ToC",
+-            "session_num": 4
++            "code": "CE (C)",
++            "session_num": 3
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ToC",
+-            "session_num": 5
++            "code": "FIS (A)",
++            "session_num": 9
+           }
+         ],
+         "s5": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 12
++            "code": "DPM",
++            "session_num": 5
++          },
++          {
++            "code": "FIS (B)",
++            "session_num": 9
+           }
+         ],
+         "s6": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 12
++            "code": "IMS",
++            "session_num": 3
+           },
+           {
+-            "code": "MC",
+-            "session_num": 2
++            "code": "LGS",
++            "session_num": 6
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-17",
++      "date": "2027-01-17",
+       "date_num": 17,
+-      "month": "Oct '26",
+-      "week": "W-5",
+-      "day": "Sat",
++      "month": "Jan '27",
++      "week": "W-4",
++      "day": "Sun",
+       "slots": {
+-        "s3": [
+-          {
+-            "code": "MC",
+-            "session_num": 3
+-          }
+-        ],
+         "s4": [
+           {
+-            "code": "MC",
++            "code": "IMS",
+             "session_num": 4
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 8
++            "code": "LGS",
++            "session_num": 7
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 9
++            "code": "IMS",
++            "session_num": 5
++          },
++          {
++            "code": "LGS",
++            "session_num": 8
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-18",
++      "date": "2027-01-18",
+       "date_num": 18,
+-      "month": "Oct '26",
+-      "week": "W-5",
+-      "day": "Sun",
++      "month": "Jan '27",
++      "week": "W-4",
++      "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "MC",
+-            "session_num": 5
++            "code": "LGS",
++            "session_num": 9
+           }
+         ],
+         "s2": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 8
++            "code": "BECON (B)",
++            "session_num": 9
++          }
++        ],
++        "s3": [
++          {
++            "code": "GTA (A)",
++            "session_num": 9
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 9
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 10
++            "code": "BECON (A)",
++            "session_num": 9
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 11
++            "code": "ICA",
++            "session_num": 1
+           }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-10-19",
++        ],
++        "s6": [
++          {
++            "code": "MPBS",
++            "session_num": 1
++          }
++        ]
++      }
++    },
++    {
++      "date": "2027-01-19",
+       "date_num": 19,
+-      "month": "Oct '26",
++      "month": "Jan '27",
+       "week": "W-5",
+-      "day": "Mon",
++      "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 8
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 11
++            "code": "LGS",
++            "session_num": 10
+           }
+         ],
+         "s2": [
+           {
+-            "code": "NGO",
+-            "session_num": 9
++            "code": "LGS",
++            "session_num": 11
+           }
+         ],
+-        "s3": [
++        "s4": [
+           {
+-            "code": "CME (B)",
+-            "session_num": 8
++            "code": "CE (A)",
++            "session_num": 4
+           },
+           {
+-            "code": "NGO",
+-            "session_num": 10
++            "code": "CE (B)",
++            "session_num": 4
++          },
++          {
++            "code": "CE (C)",
++            "session_num": 4
++          },
++          {
++            "code": "CE (D)",
++            "session_num": 4
++          },
++          {
++            "code": "CE (E)",
++            "session_num": 4
+           }
+         ],
+-        "s4": [
++        "s5": [
+           {
+-            "code": "CPM",
+-            "session_num": 9
++            "code": "ICA",
++            "session_num": 2
+           }
+         ],
+-        "s5": [
++        "s6": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 9
++            "code": "MPBS",
++            "session_num": 2
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-20",
++      "date": "2027-01-20",
+       "date_num": 20,
+-      "month": "Oct '26",
+-      "week": "W-6",
+-      "day": "Tue",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-21",
+-      "date_num": 21,
+-      "month": "Oct '26",
+-      "week": "W-6",
++      "month": "Jan '27",
++      "week": "W-5",
+       "day": "Wed",
+       "slots": {
+-        "s1": [
+-          {
+-            "code": "CME (A)",
+-            "session_num": 9
+-          },
++        "s2": [
+           {
+-            "code": "IMC",
+-            "session_num": 12
++            "code": "BECON (B)",
++            "session_num": 10
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CME (B)",
+-            "session_num": 9
++            "code": "GTA (A)",
++            "session_num": 10
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 10
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
++            "code": "BECON (A)",
+             "session_num": 10
+           }
+         ],
+         "s5": [
+           {
+-            "code": "RuM",
++            "code": "ICA",
++            "session_num": 3
++          }
++        ],
++        "s6": [
++          {
++            "code": "MPBS",
++            "session_num": 3
++          }
++        ]
++      }
++    },
++    {
++      "date": "2027-01-21",
++      "date_num": 21,
++      "month": "Jan '27",
++      "week": "W-5",
++      "day": "Thu",
++      "slots": {
++        "s1": [
++          {
++            "code": "ADM (A)",
++            "session_num": 11
++          }
++        ],
++        "s2": [
++          {
++            "code": "ADM (A)",
++            "session_num": 12
++          }
++        ],
++        "s5": [
++          {
++            "code": "ADM (B)",
++            "session_num": 11
++          },
++          {
++            "code": "LWDE:IS",
+             "session_num": 6
+           }
+         ],
+         "s6": [
+           {
+-            "code": "RuM",
++            "code": "ADM (B)",
++            "session_num": 12
++          },
++          {
++            "code": "LWDE:IS",
+             "session_num": 7
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-22",
++      "date": "2027-01-22",
+       "date_num": 22,
+-      "month": "Oct '26",
+-      "week": "W-6",
+-      "day": "Thu",
++      "month": "Jan '27",
++      "week": "W-5",
++      "day": "Fri",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 9
++            "code": "LWDE:IS",
++            "session_num": 8
+           }
+         ],
+         "s2": [
+           {
+-            "code": "MACR",
++            "code": "LWDE:IS",
+             "session_num": 9
+           }
+         ],
++        "s3": [
++          {
++            "code": "MPBS",
++            "session_num": 4
++          }
++        ],
+         "s4": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 10
++            "code": "ADM (A)",
++            "session_num": 13
+           },
+           {
+-            "code": "SL",
+-            "session_num": 9
++            "code": "BFC",
++            "session_num": 15
+           }
+         ],
+         "s5": [
+           {
+-            "code": "RuM",
+-            "session_num": 8
++            "code": "ICA",
++            "session_num": 4
+           }
+         ],
+         "s6": [
+           {
+-            "code": "RuM",
+-            "session_num": 9
++            "code": "ADM (A)",
++            "session_num": 14
++          },
++          {
++            "code": "BFC",
++            "session_num": 16
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-23",
++      "date": "2027-01-23",
+       "date_num": 23,
+-      "month": "Oct '26",
+-      "week": "W-6",
+-      "day": "Fri",
++      "month": "Jan '27",
++      "week": "W-5",
++      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
++            "code": "ADM (B)",
++            "session_num": 13
++          },
++          {
++            "code": "LWDE:IS",
+             "session_num": 10
+           }
+         ],
+         "s2": [
+           {
+-            "code": "MACR",
+-            "session_num": 10
++            "code": "ADM (B)",
++            "session_num": 14
+           }
+         ],
+         "s3": [
+           {
+-            "code": "RuM",
++            "code": "FIS (B)",
+             "session_num": 10
+           }
+         ],
+         "s4": [
+           {
+-            "code": "FT&IT",
+-            "session_num": 0
+-          },
++            "code": "BFC",
++            "session_num": 17
++          }
++        ],
++        "s5": [
+           {
+-            "code": "SL",
++            "code": "FIS (A)",
+             "session_num": 10
+           }
++        ],
++        "s6": [
++          {
++            "code": "BFC",
++            "session_num": 18
++          }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-24",
++      "date": "2027-01-24",
+       "date_num": 24,
+-      "month": "Oct '26",
+-      "week": "W-6",
+-      "day": "Sat",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-25",
+-      "date_num": 25,
+-      "month": "Oct '26",
+-      "week": "W-6",
++      "month": "Jan '27",
++      "week": "W-5",
+       "day": "Sun",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-10-26",
+-      "date_num": 26,
+-      "month": "Oct '26",
+-      "week": "W-6",
+-      "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CME (A)",
+-            "session_num": 10
+-          },
+-          {
+-            "code": "IMC",
+-            "session_num": 13
++            "code": "BFC",
++            "session_num": 19
+           }
+         ],
+         "s2": [
+           {
+-            "code": "NGO",
+-            "session_num": 11
+-          },
+-          {
+-            "code": "SDSCM",
+-            "session_num": 9
++            "code": "BFC",
++            "session_num": 20
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CME (B)",
+-            "session_num": 10
++            "code": "ADM (A)",
++            "session_num": 15
+           },
+           {
+-            "code": "NGO",
+-            "session_num": 12
++            "code": "FIS (A)",
++            "session_num": 11
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 12
++            "code": "ADM (B)",
++            "session_num": 15
+           },
+           {
+-            "code": "CTO",
+-            "session_num": 5
++            "code": "FIS (B)",
++            "session_num": 11
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 13
+-          },
++            "code": "HF",
++            "session_num": 8
++          }
++        ],
++        "s6": [
+           {
+-            "code": "CTO",
+-            "session_num": 6
++            "code": "HF",
++            "session_num": 9
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-27",
+-      "date_num": 27,
+-      "month": "Oct '26",
+-      "week": "W-7",
+-      "day": "Tue",
++      "date": "2027-01-25",
++      "date_num": 25,
++      "month": "Jan '27",
++      "week": "W-5",
++      "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 11
++            "code": "HF",
++            "session_num": 10
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 9
++            "code": "SF",
++            "session_num": 1
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CTO",
+-            "session_num": 7
++            "code": "FIS (A)",
++            "session_num": 12
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 14
+-          },
+-          {
+-            "code": "CTO",
+-            "session_num": 8
++            "code": "FIS (B)",
++            "session_num": 12
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 9
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 13
++            "code": "ICA",
++            "session_num": 5
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 9
+-          },
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 13
++            "code": "MPBS",
++            "session_num": 5
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-28",
+-      "date_num": 28,
+-      "month": "Oct '26",
+-      "week": "W-7",
++      "date": "2027-01-26",
++      "date_num": 26,
++      "month": "Jan '27",
++      "week": "W-6",
++      "day": "Tue",
++      "slots": {}
++    },
++    {
++      "date": "2027-01-27",
++      "date_num": 27,
++      "month": "Jan '27",
++      "week": "W-6",
+       "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IMC",
+-            "session_num": 14
++            "code": "FIS (B)",
++            "session_num": 13
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 10
++            "code": "SF",
++            "session_num": 2
+           }
+         ],
+         "s3": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 10
++            "code": "FIS (A)",
++            "session_num": 13
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 15
+-          },
+-          {
+-            "code": "CTO",
+-            "session_num": 9
++            "code": "MA",
++            "session_num": 16
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 10
+-          },
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 14
++            "code": "ICA",
++            "session_num": 6
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 10
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 14
+-          },
+-          {
+-            "code": "MC",
++            "code": "MPBS",
+             "session_num": 6
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-10-29",
+-      "date_num": 29,
+-      "month": "Oct '26",
+-      "week": "W-7",
++      "date": "2027-01-28",
++      "date_num": 28,
++      "month": "Jan '27",
++      "week": "W-6",
+       "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 12
++            "code": "FIS (A)",
++            "session_num": 14
+           }
+         ],
+-        "s5": [
+-          {
+-            "code": "CRM (A)",
+-            "session_num": 11
+-          },
++        "s2": [
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 15
++            "code": "M&S",
++            "session_num": 2
+           }
+         ],
+-        "s6": [
++        "s3": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 11
+-          },
++            "code": "MA",
++            "session_num": 17
++          }
++        ],
++        "s4": [
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 15
+-          },
+-          {
+-            "code": "MC",
+-            "session_num": 7
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-10-30",
+-      "date_num": 30,
+-      "month": "Oct '26",
+-      "week": "W-7",
+-      "day": "Fri",
+-      "slots": {
+-        "s6": [
+-          {
+-            "code": "MC",
+-            "session_num": 8
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-10-31",
+-      "date_num": 31,
+-      "month": "Oct '26",
+-      "week": "W-7",
+-      "day": "Sat",
+-      "slots": {
+-        "s6": [
+-          {
+-            "code": "MC",
+-            "session_num": 9
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-11-01",
+-      "date_num": 1,
+-      "month": "Nov '26",
+-      "week": "W-7",
+-      "day": "Sun",
+-      "slots": {
+-        "s6": [
+-          {
+-            "code": "MC",
+-            "session_num": 10
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-11-02",
+-      "date_num": 2,
+-      "month": "Nov '26",
+-      "week": "W-7",
+-      "day": "Mon",
+-      "slots": {
+-        "s1": [
+-          {
+-            "code": "IMC",
+-            "session_num": 15
+-          }
+-        ],
+-        "s2": [
+-          {
+-            "code": "NGO",
+-            "session_num": 13
+-          },
+-          {
+-            "code": "SDSCM",
+-            "session_num": 11
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "NGO",
+-            "session_num": 14
+-          }
+-        ],
+-        "s4": [
+-          {
+-            "code": "CPM",
+-            "session_num": 11
++            "code": "MA",
++            "session_num": 18
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (A)",
++            "code": "DPM",
+             "session_num": 6
+-          }
+-        ],
+-        "s6": [
+-          {
+-            "code": "ReM (B)",
+-            "session_num": 6
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-11-03",
+-      "date_num": 3,
+-      "month": "Nov '26",
+-      "week": "W-8",
+-      "day": "Tue",
+-      "slots": {
+-        "s1": [
+-          {
+-            "code": "IM",
+-            "session_num": 13
+-          }
+-        ],
+-        "s2": [
+-          {
+-            "code": "AMIMC",
+-            "session_num": 11
+           },
+           {
+-            "code": "MACR",
+-            "session_num": 11
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "ReM (B)",
+-            "session_num": 7
++            "code": "FIS (B)",
++            "session_num": 14
+           }
+         ],
+-        "s4": [
++        "s6": [
+           {
+-            "code": "ReM (A)",
++            "code": "DPM",
+             "session_num": 7
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-04",
+-      "date_num": 4,
+-      "month": "Nov '26",
+-      "week": "W-8",
+-      "day": "Wed",
++      "date": "2027-01-29",
++      "date_num": 29,
++      "month": "Jan '27",
++      "week": "W-6",
++      "day": "Fri",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IMC",
+-            "session_num": 16
++            "code": "DPM",
++            "session_num": 8
+           }
+         ],
+         "s2": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 12
++            "code": "DPM",
++            "session_num": 9
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 8
+-          }
+-        ],
+-        "s4": [
+-          {
+-            "code": "CPM",
+-            "session_num": 12
+-          }
+-        ],
+-        "s5": [
+-          {
+-            "code": "ReM (B)",
+-            "session_num": 8
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-11-05",
+-      "date_num": 5,
+-      "month": "Nov '26",
+-      "week": "W-8",
+-      "day": "Thu",
+-      "slots": {
+-        "s1": [
++            "code": "CE (A)",
++            "session_num": 5
++          },
+           {
+-            "code": "IM",
+-            "session_num": 14
+-          }
+-        ],
+-        "s2": [
++            "code": "CE (B)",
++            "session_num": 5
++          },
+           {
+-            "code": "AMIMC",
+-            "session_num": 12
++            "code": "CE (C)",
++            "session_num": 5
+           },
+           {
+-            "code": "MACR",
+-            "session_num": 12
+-          }
+-        ],
+-        "s3": [
++            "code": "CE (D)",
++            "session_num": 5
++          },
+           {
+-            "code": "BAAI",
+-            "session_num": 13
++            "code": "CE (E)",
++            "session_num": 5
+           }
+         ],
+         "s4": [
+           {
+-            "code": "BAAI",
+-            "session_num": 14
++            "code": "MA",
++            "session_num": 19
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 9
++            "code": "MA",
++            "session_num": 20
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 9
++            "code": "ICA",
++            "session_num": 7
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-06",
+-      "date_num": 6,
+-      "month": "Nov '26",
+-      "week": "W-8",
+-      "day": "Fri",
++      "date": "2027-01-30",
++      "date_num": 30,
++      "month": "Jan '27",
++      "week": "W-6",
++      "day": "Sat",
+       "slots": {
+-        "s1": [
+-          {
+-            "code": "BAAI",
+-            "session_num": 15
+-          }
+-        ],
+-        "s2": [
+-          {
+-            "code": "BAAI",
+-            "session_num": 16
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "ReM (A)",
+-            "session_num": 10
+-          }
+-        ],
+-        "s4": [
++        "s6": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 10
++            "code": "MPBS",
++            "session_num": 7
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-07",
+-      "date_num": 7,
+-      "month": "Nov '26",
+-      "week": "W-8",
+-      "day": "Sat",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-11-08",
+-      "date_num": 8,
+-      "month": "Nov '26",
+-      "week": "W-8",
++      "date": "2027-01-31",
++      "date_num": 31,
++      "month": "Jan '27",
++      "week": "W-6",
+       "day": "Sun",
+       "slots": {}
+     },
+     {
+-      "date": "2026-11-09",
+-      "date_num": 9,
+-      "month": "Nov '26",
+-      "week": "W-8",
++      "date": "2027-02-01",
++      "date_num": 1,
++      "month": "Feb '27",
++      "week": "W-6",
+       "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IMC",
+-            "session_num": 17
++            "code": "DWV",
++            "session_num": 11
+           }
+         ],
+         "s2": [
+           {
+-            "code": "NGO",
+-            "session_num": 15
+-          },
+-          {
+-            "code": "SDSCM",
+-            "session_num": 13
++            "code": "SF",
++            "session_num": 3
+           }
+         ],
+         "s3": [
+           {
+-            "code": "NGO",
+-            "session_num": 16
++            "code": "GTA (A)",
++            "session_num": 11
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 11
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
+-            "session_num": 13
++            "code": "B&M: D2C (A)",
++            "session_num": 1
++          },
++          {
++            "code": "DWV",
++            "session_num": 12
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CTO",
+-            "session_num": 9
++            "code": "ICA",
++            "session_num": 8
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CTO",
+-            "session_num": 10
++            "code": "MPBS",
++            "session_num": 8
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-10",
+-      "date_num": 10,
+-      "month": "Nov '26",
+-      "week": "W-9",
++      "date": "2027-02-02",
++      "date_num": 2,
++      "month": "Feb '27",
++      "week": "W-7",
+       "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 11
++            "code": "DWV",
++            "session_num": 13
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 13
++            "code": "B&M: D2C (B)",
++            "session_num": 1
+           },
+           {
+-            "code": "MACR",
+-            "session_num": 13
++            "code": "M&S",
++            "session_num": 3
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CTO",
+-            "session_num": 11
++            "code": "B&M: D2C (A)",
++            "session_num": 2
++          },
++          {
++            "code": "DWV",
++            "session_num": 14
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CTO",
+-            "session_num": 12
++            "code": "CE (A)",
++            "session_num": 6
++          },
++          {
++            "code": "CE (B)",
++            "session_num": 6
++          },
++          {
++            "code": "CE (C)",
++            "session_num": 6
++          },
++          {
++            "code": "CE (D)",
++            "session_num": 6
++          },
++          {
++            "code": "CE (E)",
++            "session_num": 6
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 11
++            "code": "ICA",
++            "session_num": 9
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 12
++            "code": "MPBS",
++            "session_num": 9
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-11",
+-      "date_num": 11,
+-      "month": "Nov '26",
+-      "week": "W-9",
++      "date": "2027-02-03",
++      "date_num": 3,
++      "month": "Feb '27",
++      "week": "W-7",
+       "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IMC",
+-            "session_num": 18
++            "code": "DWV",
++            "session_num": 15
+           }
+         ],
+         "s2": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 14
++            "code": "SF",
++            "session_num": 4
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CTO",
+-            "session_num": 13
++            "code": "GTA (A)",
++            "session_num": 12
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 12
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
+-            "session_num": 14
++            "code": "B&M: D2C (B)",
++            "session_num": 2
++          },
++          {
++            "code": "M&S",
++            "session_num": 4
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 12
+-          },
+-          {
+-            "code": "ToC",
++            "code": "IMS",
+             "session_num": 6
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 13
+-          },
+-          {
+-            "code": "ToC",
+-            "session_num": 7
++            "code": "MPBS",
++            "session_num": 10
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-12",
+-      "date_num": 12,
+-      "month": "Nov '26",
+-      "week": "W-9",
++      "date": "2027-02-04",
++      "date_num": 4,
++      "month": "Feb '27",
++      "week": "W-7",
+       "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 13
++            "code": "ICA",
++            "session_num": 10
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 14
+-          },
+-          {
+-            "code": "MACR",
+-            "session_num": 14
++            "code": "B&M: D2C (B)",
++            "session_num": 3
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 14
++            "code": "B&M: D2C (A)",
++            "session_num": 3
++          },
++          {
++            "code": "DWV",
++            "session_num": 16
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 14
++            "code": "IMS",
++            "session_num": 7
++          },
++          {
++            "code": "LGS",
++            "session_num": 12
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 12
+-          },
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 16
++            "code": "LGS",
++            "session_num": 13
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 12
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 16
++            "code": "IMS",
++            "session_num": 8
+           },
+           {
+-            "code": "MC",
+-            "session_num": 11
++            "code": "LGS",
++            "session_num": 14
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-13",
+-      "date_num": 13,
+-      "month": "Nov '26",
+-      "week": "W-9",
++      "date": "2027-02-05",
++      "date_num": 5,
++      "month": "Feb '27",
++      "week": "W-7",
+       "day": "Fri",
+       "slots": {
+-        "s2": [
+-          {
+-            "code": "ToC",
+-            "session_num": 8
+-          }
+-        ],
+-        "s3": [
++        "s1": [
+           {
+-            "code": "ToC",
++            "code": "IMS",
+             "session_num": 9
++          },
++          {
++            "code": "LGS",
++            "session_num": 15
+           }
+         ],
+-        "s4": [
++        "s2": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 13
++            "code": "CE (A)",
++            "session_num": 7
+           },
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 17
++            "code": "CE (B)",
++            "session_num": 7
++          },
++          {
++            "code": "CE (C)",
++            "session_num": 7
++          },
++          {
++            "code": "CE (D)",
++            "session_num": 7
++          },
++          {
++            "code": "CE (E)",
++            "session_num": 7
+           }
+         ],
+-        "s5": [
++        "s3": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 13
++            "code": "IMS",
++            "session_num": 10
+           },
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 17
+-          },
++            "code": "LGS",
++            "session_num": 16
++          }
++        ],
++        "s4": [
+           {
+-            "code": "MC",
+-            "session_num": 12
++            "code": "B&M: D2C (B)",
++            "session_num": 4
+           }
+         ],
+-        "s6": [
++        "s5": [
+           {
+-            "code": "MC",
+-            "session_num": 13
++            "code": "B&M: D2C (A)",
++            "session_num": 4
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-14",
+-      "date_num": 14,
+-      "month": "Nov '26",
+-      "week": "W-9",
++      "date": "2027-02-06",
++      "date_num": 6,
++      "month": "Feb '27",
++      "week": "W-7",
+       "day": "Sat",
++      "slots": {}
++    },
++    {
++      "date": "2027-02-07",
++      "date_num": 7,
++      "month": "Feb '27",
++      "week": "W-7",
++      "day": "Sun",
++      "slots": {}
++    },
++    {
++      "date": "2027-02-08",
++      "date_num": 8,
++      "month": "Feb '27",
++      "week": "W-7",
++      "day": "Mon",
+       "slots": {
+         "s1": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 14
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 18
++            "code": "BSBAS",
++            "session_num": 1
+           }
+         ],
+         "s2": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 14
+-          },
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 18
++            "code": "SF",
++            "session_num": 5
+           }
+         ],
+         "s3": [
+           {
+-            "code": "MC",
+-            "session_num": 14
++            "code": "GTA (A)",
++            "session_num": 13
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 13
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 15
+-          },
+-          {
+-            "code": "FINTECH (B)",
+-            "session_num": 19
+-          },
+-          {
+-            "code": "MC",
+-            "session_num": 15
++            "code": "B&M: D2C (A)",
++            "session_num": 5
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 15
+-          },
+-          {
+-            "code": "FINTECH (A)",
+-            "session_num": 19
++            "code": "BSBAS",
++            "session_num": 2
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ToC",
+-            "session_num": 10
+-          }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-11-15",
+-      "date_num": 15,
+-      "month": "Nov '26",
+-      "week": "W-9",
+-      "day": "Sun",
+-      "slots": {
+-        "s1": [
++            "code": "CE (A)",
++            "session_num": 8
++          },
+           {
+-            "code": "CRM (B)",
+-            "session_num": 16
++            "code": "CE (B)",
++            "session_num": 8
+           },
+           {
+-            "code": "FINTECH (B)",
+-            "session_num": 20
+-          }
+-        ],
+-        "s2": [
++            "code": "CE (C)",
++            "session_num": 8
++          },
+           {
+-            "code": "CRM (A)",
+-            "session_num": 16
++            "code": "CE (D)",
++            "session_num": 8
+           },
+           {
+-            "code": "FINTECH (A)",
+-            "session_num": 20
++            "code": "CE (E)",
++            "session_num": 8
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-16",
+-      "date_num": 16,
+-      "month": "Nov '26",
+-      "week": "W-9",
+-      "day": "Mon",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-11-17",
+-      "date_num": 17,
+-      "month": "Nov '26",
+-      "week": "W-10",
++      "date": "2027-02-09",
++      "date_num": 9,
++      "month": "Feb '27",
++      "week": "W-8",
+       "day": "Tue",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-11-18",
+-      "date_num": 18,
+-      "month": "Nov '26",
+-      "week": "W-10",
+-      "day": "Wed",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-11-19",
+-      "date_num": 19,
+-      "month": "Nov '26",
+-      "week": "W-10",
+-      "day": "Thu",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-11-20",
+-      "date_num": 20,
+-      "month": "Nov '26",
+-      "week": "W-10",
+-      "day": "Fri",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-11-21",
+-      "date_num": 21,
+-      "month": "Nov '26",
+-      "week": "W-10",
+-      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "BAAI",
+-            "session_num": 17
++            "code": "BSBAS",
++            "session_num": 3
+           }
+         ],
+         "s2": [
+           {
+-            "code": "BAAI",
+-            "session_num": 18
+-          }
+-        ],
+-        "s4": [
+-          {
+-            "code": "CRM (A)",
+-            "session_num": 17
+-          }
+-        ],
+-        "s5": [
+-          {
+-            "code": "CRM (B)",
+-            "session_num": 17
++            "code": "B&M: D2C (B)",
++            "session_num": 5
+           },
+           {
+-            "code": "MC",
+-            "session_num": 16
+-          }
+-        ],
+-        "s6": [
+-          {
+-            "code": "MC",
+-            "session_num": 17
++            "code": "M&S",
++            "session_num": 5
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-22",
+-      "date_num": 22,
+-      "month": "Nov '26",
+-      "week": "W-10",
+-      "day": "Sun",
++      "date": "2027-02-10",
++      "date_num": 10,
++      "month": "Feb '27",
++      "week": "W-8",
++      "day": "Wed",
+       "slots": {
+-        "s1": [
++        "s2": [
+           {
+-            "code": "BAAI",
+-            "session_num": 19
++            "code": "SF",
++            "session_num": 6
+           }
+         ],
+-        "s2": [
++        "s3": [
+           {
+-            "code": "BAAI",
+-            "session_num": 20
++            "code": "GTA (A)",
++            "session_num": 14
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 14
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 18
++            "code": "B&M: D2C (A)",
++            "session_num": 6
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 18
++            "code": "ADM (A)",
++            "session_num": 16
+           },
+           {
+-            "code": "MC",
+-            "session_num": 18
++            "code": "FIS (A)",
++            "session_num": 15
+           }
+         ],
+         "s6": [
+           {
+-            "code": "MC",
+-            "session_num": 19
++            "code": "ADM (B)",
++            "session_num": 16
++          },
++          {
++            "code": "FIS (B)",
++            "session_num": 15
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-23",
+-      "date_num": 23,
+-      "month": "Nov '26",
+-      "week": "W-10",
+-      "day": "Mon",
++      "date": "2027-02-11",
++      "date_num": 11,
++      "month": "Feb '27",
++      "week": "W-8",
++      "day": "Thu",
+       "slots": {
+         "s1": [
+           {
+-            "code": "ASSAM",
++            "code": "FIS (A)",
+             "session_num": 16
+           }
+         ],
+         "s2": [
+           {
+-            "code": "NGO",
+-            "session_num": 17
++            "code": "B&M: D2C (B)",
++            "session_num": 6
+           },
+           {
+-            "code": "SDSCM",
+-            "session_num": 15
++            "code": "M&S",
++            "session_num": 6
+           }
+         ],
+         "s3": [
+           {
+-            "code": "NGO",
+-            "session_num": 18
++            "code": "FIS (B)",
++            "session_num": 16
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
+-            "session_num": 15
++            "code": "ADM (A)",
++            "session_num": 17
++          },
++          {
++            "code": "IMS",
++            "session_num": 11
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 19
++            "code": "FIS (A)",
++            "session_num": 17
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (B)",
+-            "session_num": 19
++            "code": "ADM (A)",
++            "session_num": 18
+           },
+           {
+-            "code": "MC",
+-            "session_num": 20
++            "code": "IMS",
++            "session_num": 12
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-24",
+-      "date_num": 24,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Tue",
++      "date": "2027-02-12",
++      "date_num": 12,
++      "month": "Feb '27",
++      "week": "W-8",
++      "day": "Fri",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 15
++            "code": "ADM (B)",
++            "session_num": 17
++          },
++          {
++            "code": "FIS (B)",
++            "session_num": 17
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 15
++            "code": "ADM (B)",
++            "session_num": 18
+           },
+           {
+-            "code": "MACR",
+-            "session_num": 15
++            "code": "FIS (B)",
++            "session_num": 18
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 15
++            "code": "LGS",
++            "session_num": 17
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 16
++            "code": "IMS",
++            "session_num": 13
++          },
++          {
++            "code": "LGS",
++            "session_num": 18
+           }
+         ],
+         "s5": [
+           {
+-            "code": "CRM (A)",
+-            "session_num": 20
++            "code": "ADM (A)",
++            "session_num": 19
++          },
++          {
++            "code": "FIS (A)",
++            "session_num": 18
+           }
+         ],
+         "s6": [
+           {
+-            "code": "CRM (B)",
++            "code": "ADM (A)",
+             "session_num": 20
++          },
++          {
++            "code": "IMS",
++            "session_num": 14
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-25",
+-      "date_num": 25,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Wed",
++      "date": "2027-02-13",
++      "date_num": 13,
++      "month": "Feb '27",
++      "week": "W-8",
++      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IMC",
++            "code": "ADM (B)",
++            "session_num": 19
++          },
++          {
++            "code": "FIS (B)",
+             "session_num": 19
+           }
+         ],
+         "s2": [
+           {
+-            "code": "IMC",
++            "code": "ADM (B)",
++            "session_num": 20
++          },
++          {
++            "code": "FIS (B)",
+             "session_num": 20
+           }
+         ],
+         "s3": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 16
++            "code": "IMS",
++            "session_num": 15
++          },
++          {
++            "code": "LGS",
++            "session_num": 19
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
+-            "session_num": 16
++            "code": "B&M: D2C (A)",
++            "session_num": 7
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 15
++            "code": "B&M: D2C (B)",
++            "session_num": 7
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 16
++            "code": "FIS (A)",
++            "session_num": 19
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-26",
+-      "date_num": 26,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Thu",
++      "date": "2027-02-14",
++      "date_num": 14,
++      "month": "Feb '27",
++      "week": "W-8",
++      "day": "Sun",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 16
++            "code": "FIS (A)",
++            "session_num": 20
+           }
+         ],
+-        "s2": [
++        "s6": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 16
+-          },
++            "code": "LGS",
++            "session_num": 20
++          }
++        ]
++      }
++    },
++    {
++      "date": "2027-02-15",
++      "date_num": 15,
++      "month": "Feb '27",
++      "week": "W-8",
++      "day": "Mon",
++      "slots": {
++        "s1": [
+           {
+-            "code": "MACR",
+-            "session_num": 16
++            "code": "B&M: D2C (B)",
++            "session_num": 8
++          }
++        ],
++        "s2": [
++          {
++            "code": "SF",
++            "session_num": 7
+           }
+         ],
+         "s3": [
+           {
+-            "code": "CTO",
++            "code": "GTA (A)",
++            "session_num": 15
++          },
++          {
++            "code": "GTA (B)",
+             "session_num": 15
+           }
+         ],
+         "s4": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 17
++            "code": "B&M: D2C (A)",
++            "session_num": 8
+           },
+           {
+-            "code": "CTO",
+-            "session_num": 16
++            "code": "CE (A)",
++            "session_num": 9
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 17
++            "code": "CE (B)",
++            "session_num": 9
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 18
++            "code": "CE (C)",
++            "session_num": 9
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-27",
+-      "date_num": 27,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Fri",
++      "date": "2027-02-16",
++      "date_num": 16,
++      "month": "Feb '27",
++      "week": "W-9",
++      "day": "Tue",
+       "slots": {
+-        "s1": [
+-          {
+-            "code": "ReM (B)",
+-            "session_num": 17
+-          }
+-        ],
+         "s2": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 18
+-          }
+-        ],
+-        "s3": [
+-          {
+-            "code": "ASSAM",
+-            "session_num": 18
++            "code": "B&M: D2C (B)",
++            "session_num": 9
+           },
+           {
+-            "code": "CTO",
+-            "session_num": 17
++            "code": "M&S",
++            "session_num": 7
+           }
+         ],
+-        "s4": [
++        "s3": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 19
++            "code": "B&M: D2C (A)",
++            "session_num": 9
+           }
+         ],
+         "s5": [
+           {
+-            "code": "ReM (A)",
+-            "session_num": 20
++            "code": "CE (D)",
++            "session_num": 9
+           }
+         ],
+         "s6": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 19
+-          },
+-          {
+-            "code": "CTO",
+-            "session_num": 18
++            "code": "CE (E)",
++            "session_num": 9
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-28",
+-      "date_num": 28,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Sat",
++      "date": "2027-02-17",
++      "date_num": 17,
++      "month": "Feb '27",
++      "week": "W-9",
++      "day": "Wed",
+       "slots": {
+         "s1": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 19
++            "code": "B&M: D2C (B)",
++            "session_num": 10
+           }
+         ],
+         "s2": [
+           {
+-            "code": "ReM (B)",
+-            "session_num": 20
++            "code": "SF",
++            "session_num": 8
+           }
+         ],
+         "s3": [
+           {
+-            "code": "ASSAM",
+-            "session_num": 20
++            "code": "GTA (A)",
++            "session_num": 16
+           },
+           {
+-            "code": "CTO",
+-            "session_num": 19
++            "code": "GTA (B)",
++            "session_num": 16
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CTO",
+-            "session_num": 20
++            "code": "B&M: D2C (A)",
++            "session_num": 10
++          },
++          {
++            "code": "CE (A)",
++            "session_num": 10
+           }
+         ],
+         "s5": [
+           {
+-            "code": "FRM",
+-            "session_num": 1
++            "code": "CE (B)",
++            "session_num": 10
+           }
+         ],
+         "s6": [
+           {
+-            "code": "FRM",
+-            "session_num": 2
++            "code": "CE (C)",
++            "session_num": 10
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-11-29",
+-      "date_num": 29,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Sun",
++      "date": "2027-02-18",
++      "date_num": 18,
++      "month": "Feb '27",
++      "week": "W-9",
++      "day": "Thu",
+       "slots": {
+-        "s1": [
++        "s2": [
+           {
+-            "code": "FRM",
+-            "session_num": 3
++            "code": "M&S",
++            "session_num": 8
+           }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-11-30",
+-      "date_num": 30,
+-      "month": "Nov '26",
+-      "week": "W-11",
+-      "day": "Mon",
+-      "slots": {
+-        "s2": [
++        ],
++        "s3": [
+           {
+-            "code": "NGO",
+-            "session_num": 19
+-          },
++            "code": "BSBAS",
++            "session_num": 4
++          }
++        ],
++        "s4": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 17
++            "code": "IMS",
++            "session_num": 16
+           }
+         ],
+-        "s3": [
++        "s5": [
+           {
+-            "code": "NGO",
+-            "session_num": 20
++            "code": "CE (D)",
++            "session_num": 10
++          },
++          {
++            "code": "DPM",
++            "session_num": 10
+           }
+         ],
+-        "s4": [
++        "s6": [
+           {
+-            "code": "CPM",
+-            "session_num": 17
++            "code": "CE (E)",
++            "session_num": 10
++          },
++          {
++            "code": "DPM",
++            "session_num": 11
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-01",
+-      "date_num": 1,
+-      "month": "Dec '26",
+-      "week": "W-11",
+-      "day": "Tue",
++      "date": "2027-02-19",
++      "date_num": 19,
++      "month": "Feb '27",
++      "week": "W-9",
++      "day": "Fri",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 17
++            "code": "DPM",
++            "session_num": 12
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
++            "code": "BSBAS",
++            "session_num": 5
++          }
++        ],
++        "s3": [
++          {
++            "code": "GTA (A)",
+             "session_num": 17
+           },
+           {
+-            "code": "MACR",
++            "code": "GTA (B)",
+             "session_num": 17
+           }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-12-02",
+-      "date_num": 2,
+-      "month": "Dec '26",
+-      "week": "W-12",
+-      "day": "Wed",
+-      "slots": {
+-        "s2": [
++        ],
++        "s4": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 18
++            "code": "IMS",
++            "session_num": 17
+           }
+         ],
+-        "s4": [
++        "s5": [
++          {
++            "code": "DPM",
++            "session_num": 13
++          }
++        ],
++        "s6": [
+           {
+-            "code": "CPM",
++            "code": "IMS",
+             "session_num": 18
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-03",
+-      "date_num": 3,
+-      "month": "Dec '26",
+-      "week": "W-12",
+-      "day": "Thu",
++      "date": "2027-02-20",
++      "date_num": 20,
++      "month": "Feb '27",
++      "week": "W-9",
++      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
+-            "session_num": 18
++            "code": "DPM",
++            "session_num": 14
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 18
+-          },
++            "code": "DPM",
++            "session_num": 15
++          }
++        ],
++        "s3": [
+           {
+-            "code": "MACR",
+-            "session_num": 18
++            "code": "IMS",
++            "session_num": 19
+           }
+-        ]
+-      }
+-    },
+-    {
+-      "date": "2026-12-04",
+-      "date_num": 4,
+-      "month": "Dec '26",
+-      "week": "W-12",
+-      "day": "Fri",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-12-05",
+-      "date_num": 5,
+-      "month": "Dec '26",
+-      "week": "W-12",
+-      "day": "Sat",
+-      "slots": {
+-        "s5": [
++        ],
++        "s4": [
+           {
+-            "code": "FRM",
+-            "session_num": 4
++            "code": "BSBAS",
++            "session_num": 6
+           }
+         ],
+-        "s6": [
++        "s5": [
+           {
+-            "code": "FRM",
+-            "session_num": 5
++            "code": "IMS",
++            "session_num": 20
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-06",
+-      "date_num": 6,
+-      "month": "Dec '26",
+-      "week": "W-12",
++      "date": "2027-02-21",
++      "date_num": 21,
++      "month": "Feb '27",
++      "week": "W-9",
+       "day": "Sun",
+       "slots": {
+         "s1": [
+           {
+-            "code": "FRM",
+-            "session_num": 6
+-          }
+-        ],
+-        "s2": [
+-          {
+-            "code": "FRM",
++            "code": "BSBAS",
+             "session_num": 7
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-07",
+-      "date_num": 7,
+-      "month": "Dec '26",
+-      "week": "W-12",
++      "date": "2027-02-22",
++      "date_num": 22,
++      "month": "Feb '27",
++      "week": "W-9",
+       "day": "Mon",
+       "slots": {
+-        "s1": [
++        "s2": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 19
++            "code": "SF",
++            "session_num": 9
+           }
+         ],
+-        "s2": [
++        "s3": [
+           {
+-            "code": "SDSCM",
+-            "session_num": 20
++            "code": "GTA (A)",
++            "session_num": 18
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 18
+           }
+         ],
+         "s4": [
+           {
+-            "code": "CPM",
+-            "session_num": 19
++            "code": "DWV",
++            "session_num": 17
++          }
++        ],
++        "s5": [
++          {
++            "code": "DWV",
++            "session_num": 18
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-08",
+-      "date_num": 8,
+-      "month": "Dec '26",
+-      "week": "W-13",
++      "date": "2027-02-23",
++      "date_num": 23,
++      "month": "Feb '27",
++      "week": "W-10",
+       "day": "Tue",
+       "slots": {
+         "s1": [
+           {
+-            "code": "IM",
++            "code": "DWV",
+             "session_num": 19
+           }
+         ],
+         "s2": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 19
+-          },
++            "code": "M&S",
++            "session_num": 9
++          }
++        ],
++        "s3": [
+           {
+-            "code": "MACR",
+-            "session_num": 19
++            "code": "DWV",
++            "session_num": 20
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-09",
+-      "date_num": 9,
+-      "month": "Dec '26",
+-      "week": "W-13",
++      "date": "2027-02-24",
++      "date_num": 24,
++      "month": "Feb '27",
++      "week": "W-10",
+       "day": "Wed",
+       "slots": {
+-        "s4": [
++        "s2": [
+           {
+-            "code": "CPM",
+-            "session_num": 20
++            "code": "SF",
++            "session_num": 10
++          }
++        ],
++        "s3": [
++          {
++            "code": "GTA (A)",
++            "session_num": 19
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 19
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-10",
+-      "date_num": 10,
+-      "month": "Dec '26",
+-      "week": "W-13",
++      "date": "2027-02-25",
++      "date_num": 25,
++      "month": "Feb '27",
++      "week": "W-10",
+       "day": "Thu",
+       "slots": {
+-        "s1": [
++        "s2": [
+           {
+-            "code": "IM",
+-            "session_num": 20
++            "code": "M&S",
++            "session_num": 10
+           }
+         ],
+-        "s2": [
++        "s5": [
+           {
+-            "code": "AMIMC",
+-            "session_num": 20
+-          },
++            "code": "DPM",
++            "session_num": 16
++          }
++        ],
++        "s6": [
+           {
+-            "code": "MACR",
+-            "session_num": 20
++            "code": "DPM",
++            "session_num": 17
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-11",
+-      "date_num": 11,
+-      "month": "Dec '26",
+-      "week": "W-13",
++      "date": "2027-02-26",
++      "date_num": 26,
++      "month": "Feb '27",
++      "week": "W-10",
+       "day": "Fri",
+-      "slots": {}
+-    },
+-    {
+-      "date": "2026-12-12",
+-      "date_num": 12,
+-      "month": "Dec '26",
+-      "week": "W-13",
+-      "day": "Sat",
+       "slots": {
++        "s3": [
++          {
++            "code": "GTA (A)",
++            "session_num": 20
++          },
++          {
++            "code": "GTA (B)",
++            "session_num": 20
++          }
++        ],
+         "s4": [
+           {
+-            "code": "FRM",
+-            "session_num": 8
++            "code": "DPM",
++            "session_num": 18
+           }
+         ],
+         "s5": [
+           {
+-            "code": "FRM",
+-            "session_num": 9
++            "code": "DPM",
++            "session_num": 19
++          }
++        ],
++        "s6": [
++          {
++            "code": "BSBAS",
++            "session_num": 8
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-13",
+-      "date_num": 13,
+-      "month": "Dec '26",
+-      "week": "W-13",
+-      "day": "Sun",
++      "date": "2027-02-27",
++      "date_num": 27,
++      "month": "Feb '27",
++      "week": "W-10",
++      "day": "Sat",
+       "slots": {
+         "s1": [
+           {
+-            "code": "FRM",
++            "code": "DPM",
++            "session_num": 20
++          }
++        ],
++        "s2": [
++          {
++            "code": "BSBAS",
++            "session_num": 9
++          }
++        ],
++        "s3": [
++          {
++            "code": "BSBAS",
+             "session_num": 10
+           }
+         ]
+       }
+     },
+     {
+-      "date": "2026-12-14",
+-      "date_num": 14,
+-      "month": "Dec '26",
+-      "week": "W-13",
++      "date": "2027-02-28",
++      "date_num": 28,
++      "month": "Feb '27",
++      "week": "W-10",
++      "day": "Sun",
++      "slots": {}
++    },
++    {
++      "date": "2027-03-01",
++      "date_num": 1,
++      "month": "Mar '27",
++      "week": "W-10",
+       "day": "Mon",
+       "slots": {}
+     },
+     {
+-      "date": "2026-12-15",
+-      "date_num": 15,
+-      "month": "Dec '26",
+-      "week": "W-14",
++      "date": "2027-03-02",
++      "date_num": 2,
++      "month": "Mar '27",
++      "week": "W-11",
+       "day": "Tue",
+       "slots": {}
+     },
+     {
+-      "date": "2026-12-16",
+-      "date_num": 16,
+-      "month": "Dec '26",
+-      "week": "W-14",
++      "date": "2027-03-03",
++      "date_num": 3,
++      "month": "Mar '27",
++      "week": "W-11",
+       "day": "Wed",
+       "slots": {}
+     },
+     {
+-      "date": "2026-12-17",
+-      "date_num": 17,
+-      "month": "Dec '26",
+-      "week": "W-14",
++      "date": "2027-03-04",
++      "date_num": 4,
++      "month": "Mar '27",
++      "week": "W-11",
+       "day": "Thu",
+       "slots": {}
+     },
+     {
+-      "date": "2026-12-18",
+-      "date_num": 18,
+-      "month": "Dec '26",
+-      "week": "W-14",
++      "date": "2027-03-05",
++      "date_num": 5,
++      "month": "Mar '27",
++      "week": "W-11",
+       "day": "Fri",
+       "slots": {}
+     },
+     {
+-      "date": "2026-12-19",
+-      "date_num": 19,
+-      "month": "Dec '26",
+-      "week": "W-14",
++      "date": "2027-03-06",
++      "date_num": 6,
++      "month": "Mar '27",
++      "week": "W-11",
+       "day": "Sat",
+       "slots": {}
+     }
+   ],
+   "exams": [
+     {
+-      "date": "2026-10-30",
+-      "slot": "s1",
+-      "text": "MSW End Term Exam => 9.30 am"
+-    },
+-    {
+-      "date": "2026-10-30",
+-      "slot": "s4",
+-      "text": "FT&IT End Term Exam => 2.30 pm &"
+-    },
+-    {
+-      "date": "2026-10-30",
+-      "slot": "s4",
+-      "text": "SL End Term Exam => 2.30 pm"
+-    },
+-    {
+-      "date": "2026-10-31",
++      "date": "2027-01-30",
+       "slot": "s1",
+-      "text": "CME End Term Exam => 9.30 am"
++      "text": "LWDE: IS End Term Exam => 9.30 am"
+     },
+     {
+-      "date": "2026-10-31",
++      "date": "2027-01-30",
+       "slot": "s4",
+-      "text": "RuM End Term Exam => 2.30 pm"
++      "text": "ERPS / FTM End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-11-01",
++      "date": "2027-01-31",
+       "slot": "s1",
+-      "text": "Mid Term Exam (TBD)"
+-    },
+-    {
+-      "date": "2026-11-01",
+-      "slot": "s4",
+-      "text": "Mid Term Exam (TBD)"
+-    },
+-    {
+-      "date": "2026-11-29",
+-      "slot": "s2",
+-      "text": "IMC End Term Exam"
++      "text": "HF End Term Exam => 9.30 am"
+     },
+     {
+-      "date": "2026-12-01",
++      "date": "2027-01-31",
+       "slot": "s4",
+-      "text": "FINTECH End Term Exam => 2.30 pm"
++      "text": "BECON End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-12-03",
++      "date": "2027-02-09",
+       "slot": "s4",
+-      "text": "ToC End Term Exam => 2.30 pm"
++      "text": "MA End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-12-04",
++      "date": "2027-02-10",
+       "slot": "s1",
+-      "text": "BAAI End Term Exam => 9.30 am"
++      "text": "BFC End Term Exam => 9.00 am"
+     },
+     {
+-      "date": "2026-12-04",
+-      "slot": "s4",
+-      "text": "MC End Term Exam => 2.30 pm"
++      "date": "2027-02-14",
++      "slot": "s3",
++      "text": "ICA End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-12-05",
+-      "slot": "s1",
+-      "text": "CRM End Term Exam => 9.30 am"
++      "date": "2027-02-21",
++      "slot": "s3",
++      "text": "MPBS End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-12-06",
++      "date": "2027-02-23",
+       "slot": "s4",
+-      "text": "CTO End Term Exam => 2.30 pm"
++      "text": "ADM End Term Exam => 3.30 pm"
+     },
+     {
+-      "date": "2026-12-08",
++      "date": "2027-02-24",
+       "slot": "s4",
+-      "text": "ReM End Term Exam => 2.30 pm"
++      "text": "B&M:D2C End Term Exam => 3.30 pm"
+     },
+     {
+-      "date": "2026-12-09",
++      "date": "2027-02-26",
+       "slot": "s1",
+-      "text": "ASSAM End Term Exam => 9.30 am"
++      "text": "FIS End Term Exam => 9.30 am"
+     },
+     {
+-      "date": "2026-12-10",
++      "date": "2027-02-27",
+       "slot": "s4",
+-      "text": "Exam TBD"
++      "text": "DWV End Term Exam => 3.30 pm"
+     },
+     {
+-      "date": "2026-12-11",
++      "date": "2027-02-28",
+       "slot": "s1",
+-      "text": "SDSCM End Term Exam => 9.30 am"
++      "text": "SF End Term Exam => 9.30 am"
+     },
+     {
+-      "date": "2026-12-11",
++      "date": "2027-02-28",
+       "slot": "s4",
+-      "text": "Exam TBD"
++      "text": "LGS & IMS End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-12-12",
+-      "slot": "s1",
+-      "text": "Exam TBD"
+-    },
+-    {
+-      "date": "2026-12-13",
+-      "slot": "s4",
+-      "text": "CPM End Term Exam => 2.30 pm"
++      "date": "2027-03-01",
++      "slot": "s3",
++      "text": "CE End Term Exam => 1.30 pm"
+     },
+     {
+-      "date": "2026-12-14",
++      "date": "2027-03-02",
+       "slot": "s1",
+-      "text": "AMIMC End Term Exam => 9.30 am"
+-    },
+-    {
+-      "date": "2026-12-14",
+-      "slot": "s3",
+-      "text": "End Term Exams"
++      "text": "M&S End Term Exam => 9.30 am"
+     },
+     {
+-      "date": "2026-12-14",
++      "date": "2027-03-02",
+       "slot": "s5",
+-      "text": "MACR End Term Exam => 2.30 pm"
++      "text": "GTA (A) & (B) End Term Exam => 2.30 pm"
+     },
+     {
+-      "date": "2026-12-15",
++      "date": "2027-03-03",
+       "slot": "s1",
+-      "text": "IM End Term Exam => 9.30 am"
++      "text": "DPM End Term Exam => 9.30 am"
+     },
+     {
+-      "date": "2026-12-15",
++      "date": "2027-03-03",
+       "slot": "s5",
+-      "text": "FRM End Term Exam => 2.30 pm"
++      "text": "BSBAS End Term Exam => 2.30 pm"
+     }
+   ]
+ }
+\ No newline at end of file
+diff --git a/lib/eapCredits.ts b/lib/eapCredits.ts
+index 2eb4391..40fef82 100644
+--- a/lib/eapCredits.ts
++++ b/lib/eapCredits.ts
+@@ -9,7 +9,10 @@
+ //   - STEP (exchange) students get at most 20 converted credits for Term V.
+ //   - The second year must total 60-64 credits. Term VI has no fixed minimum;
+ //     its range is whatever keeps the year between 60 and 64.
+-//   - A CIS is always 4 credits, at most one per term. Students can't take a CIS in Term VI.
++//   - A CIS is always 4 credits, at most one per term. The guidelines say no CIS in
++//     Term VI, but ACAD now allows one, so the Term Planner's budget
++//     (computeTerm6Electives below) has a Term VI CIS option. The EAP card still
++//     follows the guidelines.
+ //   - Every elective is 2 or 4 credits, so course credits must be even.
+ //   - The Term VI range includes the 2-credit Capstone course.
+ 
+@@ -75,3 +78,52 @@ export function computeTerm6Range(input: CreditInput): CreditResult {
+     term6Max: Math.max(0, R.year.max - done),
+   };
+ }
++
++// ── TERM VI ELECTIVE BUDGET (Term Planner) ─────────────────────────────────
++// The student enters the second-year credits they already have (Term IV + Term V,
++// CIS included) and whether they're taking a CIS in Term VI. Capstone (2) is
++// counted for everyone. What's left of the 60–64 year total is the elective
++// range they must pick in the planner.
++
++export type Term6BudgetInput = {
++  creditsSoFar: number;
++  term6Cis: boolean;
++};
++
++export type Term6Budget = {
++  fixed: number;        // Capstone + Term VI CIS, if any
++  electiveMin: number;
++  electiveMax: number;
++  errors: string[];     // the range can't be used
++  warnings: string[];   // the range is shown, but the input looks unusual
++};
++
++export function computeTerm6Electives(input: Term6BudgetInput): Term6Budget {
++  const R = CREDIT_RULES;
++  const fixed = R.capstone + (input.term6Cis ? R.cis : 0);
++  const soFar = input.creditsSoFar;
++  const errors: string[] = [];
++  const warnings: string[] = [];
++
++  if (!Number.isInteger(soFar) || soFar < 0) {
++    errors.push('Enter a whole number of credits.');
++  } else if (soFar % 2 !== 0) {
++    errors.push('Enter an even number. Courses are 2 or 4 credits and a CIS is 4.');
++  } else if (soFar + fixed > R.year.max) {
++    errors.push(
++      `${soFar} so far + ${fixed} in Term VI is ${soFar + fixed}, above the ${R.year.max}-credit second-year maximum.`
++    );
++  } else {
++    const lo = R.term4.min + R.term5.min;
++    const hi = R.term4.max + R.term5.max;
++    if (soFar < lo || soFar > hi) {
++      warnings.push(
++        `Terms IV and V usually add up to ${lo}–${hi} credits. Check your number against your grade sheet.`
++      );
++    }
++  }
++
++  const electiveMin = Math.max(0, R.year.min - soFar - fixed);
++  const electiveMax = Math.max(0, R.year.max - soFar - fixed);
++  return { fixed, electiveMin, electiveMax, errors, warnings };
++}
+diff --git a/lib/plannerTypes.ts b/lib/plannerTypes.ts
+index 79e6dc8..41d85b6 100644
+--- a/lib/plannerTypes.ts
++++ b/lib/plannerTypes.ts
+@@ -1,7 +1,7 @@
+ // lib/plannerTypes.ts
+ //
+ // Shape of the term-planner dataset produced by scripts/parse_term_planner.py
+-// from the "Term V" sheet of the MBA batch timetable workbook.
++// from a term sheet ("Term VI" today) of the MBA batch timetable workbook.
+ //
+ // This is deliberately a *separate* data path from the Supabase `sessions`
+ // table the rest of the portal reads. The planner answers a different question
+@@ -37,7 +37,7 @@ export interface PlannerDay {
+ }
+ 
+ export interface PlannerData {
+-  term: string;                                   // "Term V"
++  term: string;                                   // "Term VI"
+   sessions: PlannerSession[];
+   courses: Record<string, PlannerCourse>;         // section code -> course
+   subject_sections: Record<string, string[]>;     // course name -> section codes
+diff --git a/scripts/parse_term_planner.py b/scripts/parse_term_planner.py
+index fe77f1c..f670389 100644
+--- a/scripts/parse_term_planner.py
++++ b/scripts/parse_term_planner.py
+@@ -4,7 +4,7 @@ parse_term_planner.py
+ Builds the term-planner dataset (data/termPlanner.json) from a term sheet of the
+ MBA batch timetable workbook.
+ 
+-    python3 scripts/parse_term_planner.py "MBA 2025-27 Batch Timetable.xlsx" --term "Term V"
++    python3 scripts/parse_term_planner.py "MBA 2025-27 Batch Timetable.xlsx" --term "Term VI"
+ 
+ Why this exists separately from lib/parseTimetable.ts:
+   parseTimetable.ts feeds Supabase with *this student's* sessions. The planner
+@@ -100,15 +100,30 @@ BARE_NUM_RE = re.compile(r"^(.+?)\s*-\s*(\d+)\s*$")
+ # "MG (A) & (B) - S13" — one physical class both sections attend. Two entries,
+ # so the slot is correctly seen as occupied for either section.
+ JOINT_RE = re.compile(r"^(.+?)\s*\(([A-Z])\)\s*&\s*\(([A-Z])\)\s*-\s*S\s*(\d+)", re.IGNORECASE)
++JOINT_BARE_RE = re.compile(r"^(.+?)\s*\(([A-Z])\)\s*&\s*\(([A-Z])\)\s*$", re.IGNORECASE)
++
++# "'GTA (B) - S4" (Term VI) — a stray quote typed in front of the code.
++STRAY_QUOTES_RE = re.compile(r"^['‘’`\"]+")
+ 
+ # ── NON-CLASS TEXT ─────────────────────────────────────────────────────────
+ NO_CLASS = {"---", "--", "<=>", "", "`", "tbd", "reserved"}
+ 
++# A fragment that is only a parenthetical is a note on the line above it:
++# "(Combined online session for all sections)", "(CR-8B-18)".
++NOTE_RE = re.compile(r"^\(.*\)$")
++
+ # Exams occupy the day but aren't teaching sessions and don't use the six normal
+ # slots ("=> 9.30 am" / "=> 2.30 pm"). Collected separately so nothing is lost
+ # silently, but kept out of `slots` — clash detection is about class timetables.
+ EXAM_MARKERS = ("end term exam", "mid term exam", "exam tbd", "end term exams")
+ 
++# Term VI's last week has one merged cell "<= End Term Exam, 9.30 am / End Term
++# Exam, 2.30 pm =>" spanning several rows, with bare course codes ("M&S", "GTA (A)
++# & (B)") on either side of it. The arrow cell is a pointer, not an exam; the
++# bare codes beside it are the exams.
++POINTER_RE = re.compile(r"^<=\s*end term exam|end term exam.*=>$", re.IGNORECASE)
++TIME_RE = re.compile(r"(\d{1,2}[.:]\d{2}\s*[ap]m)", re.IGNORECASE)
++
+ 
+ def num(value):
+     """Excel hands back floats for plain integers (13.0, 4.0) — coerce, or None."""
+@@ -151,6 +166,8 @@ def parse_month_label(value):
+         return None
+     if isinstance(value, (datetime, date)):
+         return value.strftime("%b '%y"), value.year, value.month
++    # Term VI types them as text with a curly quote ("Dec. ‘26"); the label is
++    # rebuilt below so every term displays as "Dec '26".
+     text = str(value).strip()
+     if not text or text.lower() in NO_CLASS:
+         return None
+@@ -165,7 +182,7 @@ def parse_month_label(value):
+     year = int(m.group(2))
+     if year < 100:
+         year += 2000
+-    return text, year, month
++    return date(year, month, 1).strftime("%b '%y"), year, month
+ 
+ 
+ def parse_courses(ws):
+@@ -177,7 +194,8 @@ def parse_courses(ws):
+         sl, name, codes, credits, _classroom, instructor = row
+         if num(sl) is None or not codes or not name:
+             continue
+-        for line in str(codes).split("\n"):
++        # Term VI lists Capstone as "CE (A), CE (B)\n CE (C), ..." — commas too.
++        for line in re.split(r"[\n,]", str(codes)):
+             raw = line.strip()
+             if not raw:
+                 continue
+@@ -191,29 +209,52 @@ def parse_courses(ws):
+     return courses, display
+ 
+ 
+-def parse_entries(cell_text, known, report):
++def is_exam(text: str) -> bool:
++    low = text.lower()
++    return any(marker in low for marker in EXAM_MARKERS)
++
++
++def parse_entries(cell_text, known, sections_of_base, pointer, col, report):
+     """One grid cell -> list of {code (canonical), session_num}.
+ 
+     session_num 0 means the sheet scheduled the class without numbering it
+     ("IMC - COIL Interaction", "FT&IT - Additional Session"). Those still occupy
+     the slot, so they must count for clash detection.
++
++    A code with no section where the catalogue only has sections ("CE - S1",
++    Term VI's combined Capstone session) means every section of it.
+     """
+     if cell_text is None:
+         return [], []
+ 
+     entries, exams = [], []
+ 
++    def is_course(code):
++        return code in known or code in sections_of_base
++
++    def expand(code):
++        if code in known or code not in sections_of_base:
++            return [code]
++        return sections_of_base[code]
++
+     # '/' is the sheet's intentional separator; newlines are sometimes a soft
+     # wrap and sometimes a second entry, so both are split on — only the code
+-    # and session number are needed, never the surrounding prose.
+-    for part in re.split(r"\s*/\s*|\n", str(cell_text)):
+-        part = " ".join(part.split())
++    # and session number are needed, never the surrounding prose. A cell that is
++    # only exam text keeps its '/': "ERPS / FTM End Term Exam" is one exam.
++    lines = str(cell_text).split("\n")
++    exam_only = all(not l.strip() or is_exam(l) for l in lines)
++    parts = lines if exam_only else re.split(r"\s*/\s*|\n", str(cell_text))
++
++    for part in parts:
++        part = STRAY_QUOTES_RE.sub("", " ".join(part.split())).strip()
+         if not part or part.lower() in NO_CLASS:
+             continue
++        if NOTE_RE.match(part):
++            continue
+ 
+-        low = part.lower()
+-        if any(marker in low for marker in EXAM_MARKERS):
+-            exams.append(part)
++        if is_exam(part):
++            if not POINTER_RE.search(part):  # the arrow cell is read via `pointer`
++                exams.append(part)
+             continue
+ 
+         joint = JOINT_RE.match(part)
+@@ -225,33 +266,72 @@ def parse_entries(cell_text, known, report):
+ 
+         m = ENTRY_RE.match(part)
+         if m:
+-            entries.append((canon(m.group(1)), int(m.group(2))))
++            for code in expand(canon(m.group(1))):
++                entries.append((code, int(m.group(2))))
+             continue
+ 
+         # Fallbacks below only fire for a prefix that is already a known code,
+         # so malformed prose can't invent a class.
+         m = BARE_NUM_RE.match(part)
+-        if m and canon(m.group(1)) in known:
+-            entries.append((canon(m.group(1)), int(m.group(2))))
++        if m and is_course(canon(m.group(1))):
++            for code in expand(canon(m.group(1))):
++                entries.append((code, int(m.group(2))))
+             continue
+ 
+         if " - " in part:
+-            prefix = part.split(" - ", 1)[0]
+-            if canon(prefix) in known:
+-                entries.append((canon(prefix), 0))  # scheduled but unnumbered
++            prefix = canon(part.split(" - ", 1)[0])
++            if is_course(prefix):
++                for code in expand(prefix):
++                    entries.append((code, 0))  # scheduled but unnumbered
+                 continue
+ 
++        # A bare course code beside an "<= End Term Exam =>" pointer is its exam.
++        jb = JOINT_BARE_RE.match(part)
++        if pointer and (is_course(canon(part)) or (jb and is_course(canon(jb.group(1))))):
++            first_col, last_col, left_time, right_time = pointer
++            time = left_time if col < first_col else right_time if col > last_col else None
++            exams.append(f"{part} End Term Exam" + (f" => {time}" if time else ""))
++            continue
++
+         report.add(part)
+ 
+     return entries, exams
+ 
+ 
+-def parse_timetable(ws, known, report):
++def find_exam_pointers(ws):
++    """Row number -> (first_col, last_col, left_time, right_time) for every row an
++    "<= End Term Exam ... =>" cell covers, following merged ranges down."""
++    merged = {(r.min_row, r.min_col): r for r in ws.merged_cells.ranges}
++    pointers = {}
++    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, min_col=4, max_col=9):
++        for cell in row:
++            v = cell.value
++            if not isinstance(v, str) or not re.search(r"<=|=>", v) or "end term exam" not in v.lower():
++                continue
++            parts = [" ".join(p.split()) for p in v.split("\n")]
++            if not any(POINTER_RE.search(p) for p in parts):
++                continue
++            left = next((p for p in parts if p.startswith("<=")), None)
++            right = next((p for p in parts if p.endswith("=>")), None)
++            left_time = TIME_RE.search(left).group(1) if left and TIME_RE.search(left) else None
++            right_time = TIME_RE.search(right).group(1) if right and TIME_RE.search(right) else None
++            rng = merged.get((cell.row, cell.column))
++            r1, r2 = (rng.min_row, rng.max_row) if rng else (cell.row, cell.row)
++            c1, c2 = (rng.min_col, rng.max_col) if rng else (cell.column, cell.column)
++            for r in range(r1, r2 + 1):
++                pointers[r] = (c1, c2, left_time, right_time)
++    return pointers
++
++
++def parse_timetable(ws, known, sections_of_base, report):
+     days, exams = [], []
+     month_label, year, month = "", None, None
+     week = ""
++    pointers = find_exam_pointers(ws)
+ 
+-    for row in ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=10, values_only=True):
++    for row_num, row in enumerate(
++        ws.iter_rows(min_row=1, max_row=ws.max_row, max_col=10, values_only=True), start=1
++    ):
+         col_a, col_b, col_c = row[0], row[1], row[2]
+ 
+         if col_a is not None:
+@@ -276,7 +356,10 @@ def parse_timetable(ws, known, report):
+ 
+         slots = {}
+         for idx, cell in enumerate(row[3:9], start=1):
+-            found, found_exams = parse_entries(cell, known, report)
++            # Column D is 4, so slot idx 1..6 sits in column idx + 3.
++            found, found_exams = parse_entries(
++                cell, known, sections_of_base, pointers.get(row_num), idx + 3, report
++            )
+             for raw_code, session_num in found:
+                 code = ALIASES.get(raw_code, raw_code)
+                 slots.setdefault(f"s{idx}", []).append(
+@@ -304,8 +387,13 @@ def build(filepath: str, term: str) -> dict:
+ 
+     catalogue, display = parse_courses(ws)
+     known = set(catalogue) | set(ALIASES)
++    sections_of_base = {}
++    for key in catalogue:
++        m = re.match(r"^(.*)\(([A-Z])\)$", key)
++        if m:
++            sections_of_base.setdefault(m.group(1), []).append(key)
+     unmatched = set()
+-    timetable, exams = parse_timetable(ws, known, unmatched)
++    timetable, exams = parse_timetable(ws, known, sections_of_base, unmatched)
+ 
+     # Rewrite canonical codes to their display form for everything the UI shows.
+     for day in timetable:
+@@ -357,7 +445,7 @@ def build(filepath: str, term: str) -> dict:
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("excel", help="path to the timetable .xlsx")
+-    ap.add_argument("--term", default="Term V", help='sheet/term name, e.g. "Term V"')
++    ap.add_argument("--term", default="Term VI", help='sheet/term name, e.g. "Term VI"')
+     ap.add_argument("--out", default=None, help="output json path")
+     args = ap.parse_args()
+ 
+-- 
+2.39.5 (Apple Git-154)
+
