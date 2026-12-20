@@ -15,10 +15,13 @@
 // `term` alone (no batch_label column). That's safe today because MBA1's
 // 'Term II' and MBA2's 'Term V' can never string-match — the same reasoning
 // lib/term5.ts and the sync-timetable route already rely on. If two batches
-// ever share a term label at the same time (e.g. both on 'Term III' one day),
-// sr_nominations/sr_assignments will need a batch_label column added, same as
-// subjects/sections/sessions already got in the batch_label_step*.sql
-// migration. Not urgent — flagging so it's on the record.
+// ever share a term label at the same time, sr_nominations/sr_assignments will
+// need a batch_label column added, same as subjects/sections/sessions already
+// got in the batch_label_step*.sql migration. Term III is the case where the
+// same label does recur across batches over time (MBA2 had one earlier), so
+// the Results query below scopes by the subject's batch_label as well. The
+// nominate/vote APIs need no such scoping: they match on subject ids, which
+// are per batch.
 //
 // Voting-table split: voteTableForTerm() returns a per-term PHYSICAL table
 // (sr_votes_term_v, sr_votes_term_ii, ...). It has to be created in Supabase
@@ -27,7 +30,7 @@
 // submit would 500.
 
 import { createClient, createAdminClient } from '@/lib/supabase/server';
-import { formatSrTime, srCelebrating, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
+import { formatSrTime, srCelebrating, srDateIsTbd, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
 import { subjectDisplayName } from '@/lib/subjectFullNames';
 import Sidebar from '@/components/Sidebar';
 import UserMenu from '@/components/UserMenu';
@@ -84,8 +87,8 @@ export default async function SrElectionsPage() {
 
   // The viewer's batch decides the election (lib/srElections.ts). Every DB
   // read below scopes by TERM, which is the actual isolation between cohorts:
-  // sr_nominations / sr_assignments have no batch_label column, so an MBA1
-  // student only ever sees Term II rows and an MBA2 student Term V/VI rows.
+  // sr_nominations / sr_assignments have no batch_label column, so Results
+  // also filters on the subject's batch_label.
   // Evaluated fresh on every request, never at module load.
   const election = srElectionFor(student.cohort);
   const phase = srPhase(election);
@@ -216,8 +219,11 @@ export default async function SrElectionsPage() {
     const admin = createAdminClient();
     const { data: srAssignments } = await admin
       .from('sr_assignments')
-      .select('subject_id, section_id, student_id, subjects(name), sections(section_label), students(full_name, reg_no, email, phone)')
-      .eq('term', TERM);
+      .select('subject_id, section_id, student_id, subjects!inner(name, batch_label), sections(section_label), students(full_name, reg_no, email, phone)')
+      .eq('term', TERM)
+      // Term names repeat across batches (MBA2 also had a 'Term III'), so scope
+      // to the viewer's own batch through the subject row.
+      .eq('subjects.batch_label', student.batch_label);
 
     // Split Results into the viewer's OWN classes (shown first, as "Your
     // SRs") and everyone else's ("All other SRs"). Every SR is listed; `mine`
@@ -294,7 +300,7 @@ export default async function SrElectionsPage() {
       <div className="flex flex-col gap-5">
         <div>
           <h1 className="text-2xl">SR Elections — {TERM}</h1>
-          {!showingPrevious && (
+          {!showingPrevious && !srDateIsTbd(election.nominationsOpenAt) && (
             <p className="text-inkFaint text-sm mt-1">
               Nominations {formatSrTime(election.nominationsOpenAt)} – {formatSrTime(election.nominationsCloseAt)}
               {' · '}Voting until {formatSrTime(election.votingCloseAt)}
@@ -303,11 +309,14 @@ export default async function SrElectionsPage() {
         </div>
         {showingPrevious && (
           <LaunchBanner id={election.term}>
-            <p className="font-display text-base font-semibold text-brand-900">Now or never (literally).</p>
+            <p className="font-display text-base font-semibold text-brand-900">
+              {election.isFinalElection ? 'Now or never (literally).' : `${election.term} SR elections are coming.`}
+            </p>
             <p className="mt-1">
               {election.term} SR nominations open on{' '}
-              <b className="text-ink">{formatSrTime(election.nominationsOpenAt)}</b> — the last SR
-              election of your MBA. Until then, here are the {TERM} SRs who held the fort.
+              <b className="text-ink">{formatSrTime(election.nominationsOpenAt)}</b>
+              {election.isFinalElection ? ' — the last SR election of your MBA' : ''}. Until then, here are the{' '}
+              {TERM} SRs who held the fort.
             </p>
           </LaunchBanner>
         )}
@@ -317,10 +326,11 @@ export default async function SrElectionsPage() {
         {!showingPrevious && srCount > 0 && srCelebrating(election) && (
           <LaunchBanner id={`${election.term}-results`}>
             <p className="font-display text-base font-semibold text-brand-900">
-              The final roll call.
+              {election.isFinalElection ? 'The final roll call.' : `Your ${election.term} SRs are in.`}
             </p>
             <p className="mt-1">
-              The last SRs of your MBA are in. Yours are right up top.
+              {election.isFinalElection ? 'The last SRs of your MBA are in.' : `The ${election.term} SRs are in.`} Yours
+              are right up top.
             </p>
           </LaunchBanner>
         )}

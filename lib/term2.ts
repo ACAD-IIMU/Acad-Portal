@@ -37,9 +37,8 @@
 // noted here since the vote table is an ad-hoc DB object this repo's
 // migrations don't track.
 //
-// NEXT transition, not yet started: once MBA1 needs to elect Term III's SRs
-// (ahead of Term II actually ending), create lib/term3.ts the same way this
-// file was created from lib/term1.ts, and point app/sr-elections/page.tsx at
-// TERM_3 instead of TERM_2 — at which point TERM_2 here goes back to meaning
-// only "MBA1's current term" with no election-related reader left.
+// UPDATE — the Term III SR election is set up in lib/term3.ts and
+// lib/srElections.ts. TERM_2 there is now only the previous term whose results
+// the page shows until Term III nominations open, plus MBA1's current term for
+// Home, timetable sync and the calendar sync.
 export const TERM_2 = 'Term II';

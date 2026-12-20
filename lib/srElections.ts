@@ -19,6 +19,7 @@
 // a cutoff.
 
 import { TERM_2 } from '@/lib/term2';
+import { TERM_3 } from '@/lib/term3';
 import { TERM_5 } from '@/lib/term5';
 import { TERM_6 } from '@/lib/term6';
 
@@ -37,19 +38,40 @@ export type SrElection = {
   // After voting closes, a confetti banner celebrates the new SRs on the
   // Results tab until this instant (app/sr-elections/page.tsx).
   celebrateUntil?: Date;
+  // True only for the batch's very last SR election (MBA2's Term VI). Switches
+  // the launch and celebration banners to their "last SR election of your MBA"
+  // wording; otherwise they use the plain wording.
+  isFinalElection?: boolean;
 };
+
+// Placeholder for an election whose dates aren't decided yet. Far in the
+// future, so the phase stays 'before' (Results of previousTerm only; nominate
+// and vote APIs refuse), and formatSrTime() shows "a date to be announced".
+export const SR_DATE_TBD = new Date('2099-01-01T00:00:00+05:30');
+export const srDateIsTbd = (d: Date) => d.getTime() >= SR_DATE_TBD.getTime();
 
 export type SrPhase = 'before' | 'nominations' | 'voting' | 'closed';
 
 const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
-  // MBA1 (2026-28), Term II — already held 20–25 Sep 2026; kept so the page
-  // keeps showing its closed state and results.
+  // MBA1 (2026-28), Term III. Nominations 21 Dec 6:00 pm -> 22 Dec end of day
+  // (midnight IST); voting opens when nominations close and runs 2 days, same
+  // rhythm as the Term II and Term VI elections. The voting close, dispute and
+  // celebration dates are PROPOSED: change them here if ACAD decides otherwise.
+  // Before nominations open, all of these must exist in Supabase for 'Term III'
+  // (see supabase/sr-elections-term-iii/): subjects, sections, enrollments, and
+  // the sr_votes_term_iii table (needed before voting opens, not nominations).
+  // Until nominations open the page keeps showing Term II's SRs (previousTerm).
   MBA1: {
-    term: TERM_2,
-    nominationsOpenAt: new Date('2026-09-20T00:00:00+05:30'),
-    nominationsCloseAt: new Date('2026-09-23T00:00:00+05:30'),
-    votingCloseAt: new Date('2026-09-25T00:00:00+05:30'),
+    term: TERM_3,
+    nominationsOpenAt: new Date('2026-12-21T18:00:00+05:30'),
+    nominationsCloseAt: new Date('2026-12-23T00:00:00+05:30'),
+    votingCloseAt: new Date('2026-12-25T00:00:00+05:30'),
     excludedSubjects: [],
+    previousTerm: TERM_2,
+    // Results show once voting closes (25 Dec, 12:00 am). Disputes stay open
+    // through 25 Dec; the celebration banner through 26 Dec.
+    disputesCloseAt: new Date('2026-12-26T00:00:00+05:30'),
+    celebrateUntil: new Date('2026-12-27T00:00:00+05:30'),
   },
   // MBA2 (2025-27), Term VI. Same rhythm as the Term II election: 2 days of
   // nominations, then 2 days of voting, each closing at midnight IST. Moved one
@@ -68,6 +90,7 @@ const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
     // through 3 Dec; the celebration banner through 4 Dec.
     disputesCloseAt: new Date('2026-12-04T00:00:00+05:30'),
     celebrateUntil: new Date('2026-12-05T00:00:00+05:30'),
+    isFinalElection: true,
   },
 };
 
@@ -103,6 +126,7 @@ export function srCelebrating(election: SrElection, now: Date = new Date()): boo
 
 /** "28 Nov, 12:00 am" in IST — for messages like "Nominations open on …". */
 export function formatSrTime(d: Date): string {
+  if (srDateIsTbd(d)) return 'a date to be announced';
   return d.toLocaleString('en-IN', {
     day: 'numeric',
     month: 'short',
