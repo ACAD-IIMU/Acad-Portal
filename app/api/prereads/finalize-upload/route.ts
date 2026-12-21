@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { getFileMetadata } from '@/lib/googleDrive';
+import { srSectionFilter } from '@/lib/combinedSessions';
 
 function extractDriveFileId(input: string): string | null {
   const trimmed = input.trim();
@@ -45,11 +46,12 @@ export async function POST(request: NextRequest) {
 
   const { data: srCheck } = await supabase
     .from('sr_assignments')
-    .select('id')
+    .select('id, section_id')
     .eq('subject_id', session.subject_id)
     .eq('term', session.term)
-    .or(session.section_id ? `section_id.eq.${session.section_id}` : `section_id.is.null`)
+    .or(srSectionFilter(session.section_id))
     .eq('student_id', student.id)
+    .limit(1)
     .maybeSingle();
 
   if (!srCheck) {
@@ -74,13 +76,17 @@ export async function POST(request: NextRequest) {
 
   let appliedToNextSession = false;
   if (applyToNextSession) {
+    const srSection: string | null = session.section_id ?? (srCheck as any).section_id ?? null;
     const { data: nextSession } = await supabase
       .from('sessions')
       .select('id')
       .eq('subject_id', session.subject_id)
       .eq('term', session.term)
       .eq('session_number', session.session_number + 1)
-      .or(session.section_id ? `section_id.eq.${session.section_id}` : `section_id.is.null`)
+      // The next session in this SR's own section, or a combined (no-section) one — session
+      // numbers run across both (e.g. CE Term VI: 1 combined, 2–3 per section, 4 combined).
+      .or(srSection ? `section_id.eq.${srSection},section_id.is.null` : 'section_id.is.null')
+      .limit(1)
       .maybeSingle();
 
     if (nextSession) {

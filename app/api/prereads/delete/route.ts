@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { deletePrereadFile } from '@/lib/googleDrive';
+import { srSectionFilter } from '@/lib/combinedSessions';
 
 export async function POST(request: NextRequest) {
   const supabase = createClient();
@@ -29,8 +30,9 @@ export async function POST(request: NextRequest) {
     .select('id')
     .eq('subject_id', session.subject_id)
     .eq('term', session.term)
-    .or(session.section_id ? `section_id.eq.${session.section_id}` : `section_id.is.null`)
+    .or(srSectionFilter(session.section_id))
     .eq('student_id', student.id)
+    .limit(1)
     .maybeSingle();
 
   if (!srCheck) {

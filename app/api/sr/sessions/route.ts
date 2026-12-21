@@ -34,7 +34,9 @@ export async function GET() {
       .gte('session_date', today)
       .order('session_date');
 
-    query = a.section_id ? query.eq('section_id', a.section_id) : query.is('section_id', null);
+    // A sectioned SR also gets the subject's combined (no-section) sessions — see
+    // lib/combinedSessions.ts. Any SR of the subject may attach their prereads.
+    query = a.section_id ? query.or(`section_id.eq.${a.section_id},section_id.is.null`) : query.is('section_id', null);
 
     const { data: sessions } = await query;
     if (sessions) {
@@ -45,7 +47,10 @@ export async function GET() {
     }
   }
 
-  allSessions.sort((x, y) => x.session_date.localeCompare(y.session_date));
+  // An SR holding two sections of one subject would get its combined sessions twice.
+  const seen = new Set<string>();
+  const uniqueSessions = allSessions.filter((s) => (seen.has(s.id) ? false : (seen.add(s.id), true)));
+  uniqueSessions.sort((x, y) => x.session_date.localeCompare(y.session_date));
 
   // For the "post a class announcement" form on the SR Tools page — which of their
   // subject+section assignments can they post to, named for a dropdown. Reuses the
@@ -68,7 +73,7 @@ export async function GET() {
 
   return NextResponse.json({
     isSr: true,
-    sessions: allSessions,
+    sessions: uniqueSessions,
     assignmentOptions,
     announcements: announcements ?? []
   });
