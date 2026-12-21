@@ -63,7 +63,7 @@ const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
   // Until nominations open the page keeps showing Term II's SRs (previousTerm).
   MBA1: {
     term: TERM_3,
-    nominationsOpenAt: new Date('2026-12-21T18:00:00+05:30'),
+    nominationsOpenAt: new Date('2026-12-21T14:00:00+05:30'),
     nominationsCloseAt: new Date('2026-12-23T00:00:00+05:30'),
     votingCloseAt: new Date('2026-12-25T00:00:00+05:30'),
     excludedSubjects: [],
