@@ -30,7 +30,7 @@
 // submit would 500.
 
 import { createClient, createAdminClient } from '@/lib/supabase/server';
-import { formatSrTime, srCelebrating, srDateIsTbd, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
+import { formatSrTime, srCelebrating, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
 import { subjectDisplayName } from '@/lib/subjectFullNames';
 import Sidebar from '@/components/Sidebar';
 import UserMenu from '@/components/UserMenu';
@@ -300,11 +300,11 @@ export default async function SrElectionsPage() {
       <div className="flex flex-col gap-5">
         <div>
           <h1 className="text-2xl">SR Elections — {TERM}</h1>
-          {!showingPrevious && !srDateIsTbd(election.nominationsOpenAt) && (
-            <p className="text-inkFaint text-sm mt-1">
-              Nominations {formatSrTime(election.nominationsOpenAt)} – {formatSrTime(election.nominationsCloseAt)}
-              {' · '}Voting until {formatSrTime(election.votingCloseAt)}
-            </p>
+          {phase === 'nominations' && (
+            <p className="text-inkFaint text-sm mt-1">Nominations are open now.</p>
+          )}
+          {phase === 'voting' && (
+            <p className="text-inkFaint text-sm mt-1">Voting is open now.</p>
           )}
         </div>
         {showingPrevious && (
