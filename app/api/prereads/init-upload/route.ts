@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { createClient } from '@/lib/supabase/server';
 import { initiateResumableUpload } from '@/lib/googleDrive';
+import { srSectionFilter } from '@/lib/combinedSessions';
 
 async function verifySr(supabase: any, studentId: string, sessionId: string) {
   const { data: session } = await supabase
@@ -15,8 +16,9 @@ async function verifySr(supabase: any, studentId: string, sessionId: string) {
     .select('id')
     .eq('subject_id', session.subject_id)
     .eq('term', session.term)
-    .or(session.section_id ? `section_id.eq.${session.section_id}` : `section_id.is.null`)
+    .or(srSectionFilter(session.section_id))
     .eq('student_id', studentId)
+    .limit(1)
     .maybeSingle();
 
   if (!srCheck) return { ok: false as const, error: 'You are not the assigned SR for this session', status: 403 };

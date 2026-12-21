@@ -280,8 +280,13 @@ export async function pushScheduleToCalendar(studentId: string): Promise<PushRes
     .in('term', terms)
     .eq('batch_label', batchLabel);
 
-  const sessions = (allTermSessions ?? []).filter((s) =>
-    enrolledKeys.has(`${s.subject_id}::${s.section_id ?? 'null'}`)
+  // Plus combined sessions: a session with no section belongs to everyone enrolled in that
+  // subject, whatever their section — same rule as the RLS policy (lib/combinedSessions.ts).
+  const enrolledSubjects = new Set(enrollments.map((e) => e.subject_id));
+  const sessions = (allTermSessions ?? []).filter(
+    (s) =>
+      enrolledKeys.has(`${s.subject_id}::${s.section_id ?? 'null'}`) ||
+      (s.section_id === null && enrolledSubjects.has(s.subject_id))
   );
 
   // Bounded concurrency AND paced between chunks — concurrency alone (an earlier fix)

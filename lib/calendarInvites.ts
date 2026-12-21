@@ -606,6 +606,8 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
 
   const emailsBySubjectSection = new Map<string, string[]>();
   const enrollmentsBySubject = new Map<string, { student_id: string; section_id: string | null }[]>();
+  // For combined sessions (see lib/combinedSessions.ts): everyone in the subject that term.
+  const enrollmentsBySubjectTerm = new Map<string, { student_id: string; section_id: string | null }[]>();
   const enrolledEmailsByTerm = new Map<string, Set<string>>(); // batch-wide events go to that term's students
   for (const e of data.enrollments) {
     const email = data.emailById.get(e.student_id)!;
@@ -617,13 +619,29 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
     emailsBySubjectSection.get(k)!.push(email);
     if (!enrollmentsBySubject.has(e.subject_id)) enrollmentsBySubject.set(e.subject_id, []);
     enrollmentsBySubject.get(e.subject_id)!.push(e);
+    const st = `${e.subject_id}::${t}`;
+    if (!enrollmentsBySubjectTerm.has(st)) enrollmentsBySubjectTerm.set(st, []);
+    enrollmentsBySubjectTerm.get(st)!.push(e);
   }
 
   for (const s of data.sessions) {
     const timing = sessionTiming(s);
     if (Date.parse(timing.endAt) <= now) continue; // already over
 
-    const emails = emailsBySubjectSection.get(`${s.subject_id}::${s.section_id ?? 'null'}`) ?? [];
+    let emails = emailsBySubjectSection.get(`${s.subject_id}::${s.section_id ?? 'null'}`) ?? [];
+    let feedKeys = [model.feedFor(s.subject_id, s.section_id)];
+    let combined = false;
+    if (emails.length === 0 && !s.section_id) {
+      // A combined session of a sectioned subject (no student has a null section for it):
+      // it goes to every enrolled student, on each of their own section calendars. Before
+      // this it matched nobody and was counted as "no students" — see lib/combinedSessions.ts.
+      const ens = enrollmentsBySubjectTerm.get(`${s.subject_id}::${s.term}`) ?? [];
+      if (ens.length > 0) {
+        emails = [...new Set(ens.map((en) => data.emailById.get(en.student_id)!))];
+        feedKeys = [...new Set(ens.map((en) => model.feedFor(s.subject_id, en.section_id)))];
+        combined = true;
+      }
+    }
     if (emails.length === 0) {
       classesWithNoStudents++;
       continue;
@@ -645,12 +663,13 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
     entries.push({
       origin,
       summary: `${name}${suffix}`,
-      descriptionLines: [section ? `Section ${section}` : null, s.room ? `Room ${s.room}` : null].filter(
-        (l): l is string => l !== null
-      ),
+      descriptionLines: [
+        section ? `Section ${section}` : combined ? 'All sections (combined session)' : null,
+        s.room ? `Room ${s.room}` : null
+      ].filter((l): l is string => l !== null),
       location: s.room,
       timing,
-      feedKeys: [model.feedFor(s.subject_id, s.section_id)],
+      feedKeys,
       guestEmails: emails,
       idFor: sessionEventId
     });
