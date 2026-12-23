@@ -30,7 +30,7 @@
 // submit would 500.
 
 import { createClient, createAdminClient } from '@/lib/supabase/server';
-import { formatSrTime, srCelebrating, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
+import { formatSrTime, srCelebrating, srVotingOpensAt, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
 import { subjectDisplayName } from '@/lib/subjectFullNames';
 import Sidebar from '@/components/Sidebar';
 import UserMenu from '@/components/UserMenu';
@@ -110,6 +110,8 @@ export default async function SrElectionsPage() {
       <p className="text-sm text-inkFaint italic card p-5">
         {phase === 'before'
           ? `Nominations open on ${formatSrTime(election.nominationsOpenAt)}.`
+          : phase === 'between'
+          ? 'Nominations are closed. Voting will open soon.'
           : phase === 'voting'
           ? 'Nominations are closed. Voting is now open — head to the Voting tab.'
           : 'Nominations and voting have closed — check the Results tab.'}
@@ -196,7 +198,7 @@ export default async function SrElectionsPage() {
     ? <VotingForm term={TERM} />
     : phase === 'closed'
     ? notice('Voting closed. Results will be posted soon.')
-    : notice(`Voting opens on ${formatSrTime(election.nominationsCloseAt)}, once nominations close.`);
+    : notice(`Voting opens on ${formatSrTime(srVotingOpensAt(election))}.`);
 
   // Results: read from sr_assignments directly (not re-derived from votes) — this is
   // the exact table that grants real SR access site-wide, so the list shown here can

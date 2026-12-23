@@ -43,6 +43,8 @@ export async function POST(req: Request) {
         ? `Nominations open on ${formatSrTime(election.nominationsOpenAt)}.`
         : phase === 'voting'
         ? 'Nominations are closed. Voting is now open.'
+        : phase === 'between'
+        ? 'Nominations are closed. Voting will open soon.'
         : 'Nominations are closed.';
     return NextResponse.json({ error: message }, { status: 403 });
   }

@@ -38,6 +38,10 @@ export type SrElection = {
   // After voting closes, a confetti banner celebrates the new SRs on the
   // Results tab until this instant (app/sr-elections/page.tsx).
   celebrateUntil?: Date;
+  // When voting opens. Leave out and voting opens the moment nominations close
+  // (MBA2's behaviour). Set it later than nominationsCloseAt to keep a gap
+  // between the two, or to SR_DATE_TBD while the voting date is undecided.
+  votingOpensAt?: Date;
   // True only for the batch's very last SR election (MBA2's Term VI). Switches
   // the launch and celebration banners to their "last SR election of your MBA"
   // wording; otherwise they use the plain wording.
@@ -50,28 +54,30 @@ export type SrElection = {
 export const SR_DATE_TBD = new Date('2099-01-01T00:00:00+05:30');
 export const srDateIsTbd = (d: Date) => d.getTime() >= SR_DATE_TBD.getTime();
 
-export type SrPhase = 'before' | 'nominations' | 'voting' | 'closed';
+// 'between' = nominations have closed but voting hasn't been opened yet (only
+// when an election sets votingOpensAt later than nominationsCloseAt).
+export type SrPhase = 'before' | 'nominations' | 'between' | 'voting' | 'closed';
 
 const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
-  // MBA1 (2026-28), Term III. Nominations 21 Dec 6:00 pm -> 22 Dec end of day
-  // (midnight IST); voting opens when nominations close and runs 2 days, same
-  // rhythm as the Term II and Term VI elections. The voting close, dispute and
-  // celebration dates are PROPOSED: change them here if ACAD decides otherwise.
-  // Before nominations open, all of these must exist in Supabase for 'Term III'
-  // (see supabase/sr-elections-term-iii/): subjects, sections, enrollments, and
-  // the sr_votes_term_iii table (needed before voting opens, not nominations).
-  // Until nominations open the page keeps showing Term II's SRs (previousTerm).
+  // MBA1 (2026-28), Term III. Nominations 21 Dec 6:00 pm -> end of 23 Dec
+  // (midnight IST, i.e. 24 Dec 12:00 am). Voting does NOT start automatically:
+  // votingOpensAt and votingCloseAt are SR_DATE_TBD until the dates are decided.
+  // Until then, after nominations close the page says voting will open soon.
+  // To open voting, replace both with real dates, e.g.
+  //   votingOpensAt:  new Date('2026-12-24T18:00:00+05:30'),
+  //   votingCloseAt:  new Date('2026-12-26T00:00:00+05:30'),
+  // and (optional) disputesCloseAt / celebrateUntil a day or two after that.
+  // The sr_votes_term_iii table (supabase/sr-elections-term-iii/step2) must
+  // exist before voting opens. Until nominations open the page keeps showing
+  // Term II's SRs (previousTerm).
   MBA1: {
     term: TERM_3,
     nominationsOpenAt: new Date('2026-12-21T18:00:00+05:30'),
-    nominationsCloseAt: new Date('2026-12-23T00:00:00+05:30'),
-    votingCloseAt: new Date('2026-12-25T00:00:00+05:30'),
+    nominationsCloseAt: new Date('2026-12-24T00:00:00+05:30'),
+    votingOpensAt: SR_DATE_TBD,
+    votingCloseAt: SR_DATE_TBD,
     excludedSubjects: [],
     previousTerm: TERM_2,
-    // Results show once voting closes (25 Dec, 12:00 am). Disputes stay open
-    // through 25 Dec; the celebration banner through 26 Dec.
-    disputesCloseAt: new Date('2026-12-26T00:00:00+05:30'),
-    celebrateUntil: new Date('2026-12-27T00:00:00+05:30'),
   },
   // MBA2 (2025-27), Term VI. Same rhythm as the Term II election: 2 days of
   // nominations, then 2 days of voting, each closing at midnight IST. Moved one
@@ -99,9 +105,15 @@ export function srElectionFor(cohort: string | null | undefined): SrElection {
   return cohort === 'MBA1' ? ELECTIONS.MBA1 : ELECTIONS.MBA2;
 }
 
+/** When voting opens: votingOpensAt if set, otherwise as soon as nominations close. */
+export function srVotingOpensAt(election: SrElection): Date {
+  return election.votingOpensAt ?? election.nominationsCloseAt;
+}
+
 export function srPhase(election: SrElection, now: Date = new Date()): SrPhase {
   if (now < election.nominationsOpenAt) return 'before';
   if (now < election.nominationsCloseAt) return 'nominations';
+  if (now < srVotingOpensAt(election)) return 'between';
   if (now < election.votingCloseAt) return 'voting';
   return 'closed';
 }

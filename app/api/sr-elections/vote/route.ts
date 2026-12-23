@@ -9,7 +9,7 @@
 import { NextResponse } from 'next/server';
 import { createClient, createAdminClient } from '@/lib/supabase/server';
 import { voteTableForTerm } from '@/app/sr-elections/voteTable';
-import { formatSrTime, srElectionFor, srPhase } from '@/lib/srElections';
+import { formatSrTime, srElectionFor, srPhase, srVotingOpensAt } from '@/lib/srElections';
 
 type Vote = { subjectId: string; sectionId: string | null; candidateStudentId: string };
 
@@ -36,7 +36,7 @@ export async function POST(req: Request) {
     const message =
       phase === 'closed'
         ? 'Voting is closed for your batch.'
-        : `Voting opens on ${formatSrTime(election.nominationsCloseAt)}.`;
+        : `Voting opens on ${formatSrTime(srVotingOpensAt(election))}.`;
     return NextResponse.json({ error: message }, { status: 403 });
   }
 
