@@ -197,7 +197,7 @@ export default async function SrElectionsPage() {
   const votingContent = votingOpenForViewer
     ? <VotingForm term={TERM} />
     : phase === 'closed'
-    ? notice('Voting closed. Results will be posted soon.')
+    ? notice('Voting has closed. Results will be announced soon.')
     : notice(`Voting opens on ${formatSrTime(srVotingOpensAt(election))}.`);
 
   // Results: read from sr_assignments directly (not re-derived from votes) — this is
@@ -214,9 +214,7 @@ export default async function SrElectionsPage() {
   let resultsContent: ReactNode;
   let srCount = 0;
   if (!resultsReady) {
-    resultsContent = notice(
-      `Results are posted after voting closes on ${formatSrTime(election.votingCloseAt)}.`
-    );
+    resultsContent = notice('Results will be announced soon.');
   } else {
     const admin = createAdminClient();
     const { data: srAssignments } = await admin
@@ -278,7 +276,12 @@ export default async function SrElectionsPage() {
       .sort((a, b) => a.subjectName.localeCompare(b.subjectName) || (a.sectionLabel ?? '').localeCompare(b.sectionLabel ?? ''));
 
     srCount = new Set(resultsRows.map((r) => r.regNo)).size; // people, not seats: some hold two
-    resultsContent = (
+    // Results are never shown on a timer: they appear only once ACAD has checked
+    // the count and published the winners into sr_assignments (step4b SQL). Until
+    // then, even after voting has closed, this tab shows the note below.
+    resultsContent = resultsRows.length === 0 && !showingPrevious ? (
+      notice('Results will be announced soon.')
+    ) : (
       <Results
         rows={resultsRows}
         disputes={

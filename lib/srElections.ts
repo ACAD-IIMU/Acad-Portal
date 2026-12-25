@@ -60,13 +60,10 @@ export type SrPhase = 'before' | 'nominations' | 'between' | 'voting' | 'closed'
 
 const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
   // MBA1 (2026-28), Term III. Nominations 21 Dec 6:00 pm -> end of 23 Dec
-  // (midnight IST, i.e. 24 Dec 12:00 am). Voting does NOT start automatically:
-  // votingOpensAt and votingCloseAt are SR_DATE_TBD until the dates are decided.
-  // Until then, after nominations close the page says voting will open soon.
-  // To open voting, replace both with real dates, e.g.
-  //   votingOpensAt:  new Date('2026-12-24T18:00:00+05:30'),
-  //   votingCloseAt:  new Date('2026-12-26T00:00:00+05:30'),
-  // and (optional) disputesCloseAt / celebrateUntil a day or two after that.
+  // (24 Dec 12:00 am IST). Voting 25 Dec 3:00 pm -> 26 Dec 11:59:59 pm; between
+  // the two the page says voting will open soon. Results are not scheduled:
+  // they show only once ACAD publishes them (step4b SQL), so there are no
+  // dispute or celebration dates here.
   // The sr_votes_term_iii table (supabase/sr-elections-term-iii/step2) must
   // exist before voting opens. Until nominations open the page keeps showing
   // Term II's SRs (previousTerm).
@@ -74,8 +71,8 @@ const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
     term: TERM_3,
     nominationsOpenAt: new Date('2026-12-21T18:00:00+05:30'),
     nominationsCloseAt: new Date('2026-12-24T00:00:00+05:30'),
-    votingOpensAt: SR_DATE_TBD,
-    votingCloseAt: SR_DATE_TBD,
+    votingOpensAt: new Date('2026-12-25T15:00:00+05:30'),
+    votingCloseAt: new Date('2026-12-26T23:59:59+05:30'),
     excludedSubjects: [],
     previousTerm: TERM_2,
   },
