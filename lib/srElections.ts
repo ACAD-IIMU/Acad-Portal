@@ -23,6 +23,27 @@ import { TERM_3 } from '@/lib/term3';
 import { TERM_5 } from '@/lib/term5';
 import { TERM_6 } from '@/lib/term6';
 
+// A tie-break re-election inside ONE course section, between named candidates.
+// Only students enrolled in that course + section can vote, and only for those
+// candidates. It runs alongside the main schedule and never touches the main
+// Voting / Results tabs for anyone else (app/sr-elections/page.tsx adds a card
+// under the Voting tab for the eligible students only).
+export type SrRunoff = {
+  course: string; // subjects.name, e.g. 'MDW'
+  section: string; // sections.section_label, e.g. 'A'
+  candidateRegNos: string[]; // students.reg_no of the tied contestants
+  opensAt: Date;
+  closesAt: Date;
+};
+
+export type SrRunoffState = 'upcoming' | 'open' | 'closed';
+
+export function srRunoffState(r: SrRunoff, now: Date = new Date()): SrRunoffState {
+  if (now < r.opensAt) return 'upcoming';
+  if (now < r.closesAt) return 'open';
+  return 'closed';
+}
+
 export type SrElection = {
   term: string;
   nominationsOpenAt: Date;
@@ -46,6 +67,8 @@ export type SrElection = {
   // the launch and celebration banners to their "last SR election of your MBA"
   // wording; otherwise they use the plain wording.
   isFinalElection?: boolean;
+  // Tie-break re-elections (see SrRunoff). Leave out when there are none.
+  runoffs?: SrRunoff[];
 };
 
 // Placeholder for an election whose dates aren't decided yet. Far in the
@@ -75,6 +98,25 @@ const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
     votingCloseAt: new Date('2026-12-26T23:59:59+05:30'),
     excludedSubjects: [],
     previousTerm: TERM_2,
+    // Tie-break re-elections after the main vote. Voting window is PROPOSED:
+    // change opensAt / closesAt here. Needs supabase/sr-elections-term-iii/
+    // step5_runoff_table.sql run first.
+    runoffs: [
+      {
+        course: 'MDW',
+        section: 'A',
+        candidateRegNos: ['2611287', '2611367'], // Harsh Khandelwal, Zeel Bhatt
+        opensAt: new Date('2026-12-28T15:00:00+05:30'),
+        closesAt: new Date('2026-12-28T20:00:00+05:30')
+      },
+      {
+        course: 'SS',
+        section: 'A',
+        candidateRegNos: ['2611037', '2611282'], // Ambika Bhati, Sanchanaa S D
+        opensAt: new Date('2026-12-28T15:00:00+05:30'),
+        closesAt: new Date('2026-12-28T20:00:00+05:30')
+      }
+    ]
   },
   // MBA2 (2025-27), Term VI. Same rhythm as the Term II election: 2 days of
   // nominations, then 2 days of voting, each closing at midnight IST. Moved one

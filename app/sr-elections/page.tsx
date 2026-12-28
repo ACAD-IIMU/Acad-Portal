@@ -30,12 +30,14 @@
 // submit would 500.
 
 import { createClient, createAdminClient } from '@/lib/supabase/server';
-import { formatSrTime, srCelebrating, srVotingOpensAt, srDisputesOpen, srElectionFor, srPhase } from '@/lib/srElections';
+import { formatSrTime, srCelebrating, srVotingOpensAt, srDisputesOpen, srElectionFor, srPhase, srRunoffState } from '@/lib/srElections';
 import { subjectDisplayName } from '@/lib/subjectFullNames';
 import Sidebar from '@/components/Sidebar';
 import UserMenu from '@/components/UserMenu';
 import NominationForm from './NominationForm';
 import VotingForm from './VotingForm';
+import RunoffVoting, { type RunoffCard } from './RunoffVoting';
+import { runoffTableForTerm } from './voteTable';
 import SrElectionsTabs from './Tabs';
 import LaunchBanner from './LaunchBanner';
 import Results, { type SrRow } from './Results';
@@ -200,6 +202,62 @@ export default async function SrElectionsPage() {
     ? notice('Voting has closed. Results will be announced soon.')
     : notice(`Voting opens on ${formatSrTime(srVotingOpensAt(election))}.`);
 
+  // Tie-break re-elections (lib/srElections.ts `runoffs`): a card under the
+  // Voting tab, shown ONLY to students enrolled in a runoff's course + section.
+  // Everyone else gets no extra query and an unchanged Voting tab.
+  let runoffContent: ReactNode = null;
+  let runoffOpenForViewer = false;
+  if (!showingPrevious && (election.runoffs ?? []).length > 0) {
+    const { data: viewerEnr } = await supabase
+      .from('enrollments')
+      .select('subject_id, section_id, subjects(name), sections(section_label)')
+      .eq('student_id', student.id)
+      .eq('term', TERM);
+    const adminForRunoff = createAdminClient();
+    const cards: RunoffCard[] = [];
+    for (const r of election.runoffs ?? []) {
+      const enr = (viewerEnr ?? []).find(
+        (e: any) => e.subjects?.name === r.course && e.sections?.section_label === r.section
+      ) as any;
+      if (!enr) continue;
+      const { data: cands } = await adminForRunoff
+        .from('students')
+        .select('id, full_name')
+        .in('reg_no', r.candidateRegNos);
+      const { data: myVote } = await adminForRunoff
+        .from(runoffTableForTerm(TERM))
+        .select('candidate_student_id')
+        .eq('student_id', student.id)
+        .eq('subject_id', enr.subject_id)
+        .maybeSingle();
+      const candidates = (cands ?? [])
+        .map((c: any) => ({ id: c.id as string, name: c.full_name as string }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      const state = srRunoffState(r);
+      if (state === 'open') runoffOpenForViewer = true;
+      cards.push({
+        key: `${r.course}-${r.section}`,
+        title: `${subjectDisplayName(r.course, TERM) || r.course} · Sec ${r.section}`,
+        state,
+        opensAtLabel: formatSrTime(r.opensAt),
+        closesAtLabel: formatSrTime(r.closesAt),
+        subjectId: enr.subject_id,
+        sectionId: enr.section_id ?? null,
+        candidates,
+        votedFor: myVote ? candidates.find((c) => c.id === (myVote as any).candidate_student_id)?.name ?? 'your choice' : null
+      });
+    }
+    if (cards.length > 0) runoffContent = <RunoffVoting cards={cards} term={TERM} />;
+  }
+  const votingWithRunoff = runoffContent ? (
+    <div className="flex flex-col gap-5">
+      {votingContent}
+      {runoffContent}
+    </div>
+  ) : (
+    votingContent
+  );
+
   // Results: read from sr_assignments directly (not re-derived from votes) — this is
   // the exact table that grants real SR access site-wide, so the list shown here can
   // never drift from who actually has SR permissions. Uses the admin client
@@ -341,13 +399,19 @@ export default async function SrElectionsPage() {
         )}
         <SrElectionsTabs
           nomination={nominationContent}
-          voting={votingContent}
+          voting={votingWithRunoff}
           results={resultsContent}
           // Before the new election opens, only the previous term's Results
           // are shown — there's nothing to nominate or vote for yet.
           resultsOnly={showingPrevious}
           // Land on the tab a student can act on in each phase.
-          initialTab={phase === 'voting' ? 'voting' : phase === 'closed' ? 'results' : 'nomination'}
+          initialTab={
+            phase === 'voting' || runoffOpenForViewer
+              ? 'voting'
+              : phase === 'closed'
+              ? 'results'
+              : 'nomination'
+          }
         />
       </div>
     </Shell>
