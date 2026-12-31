@@ -199,7 +199,7 @@ export default async function SrElectionsPage() {
   const votingContent = votingOpenForViewer
     ? <VotingForm term={TERM} />
     : phase === 'closed'
-    ? notice('Voting has closed. Results will be announced soon.')
+    ? notice('Voting has closed. You can see the elected SRs in the Results tab.')
     : notice(`Voting opens on ${formatSrTime(srVotingOpensAt(election))}.`);
 
   // Tie-break re-elections (lib/srElections.ts `runoffs`): a card under the
