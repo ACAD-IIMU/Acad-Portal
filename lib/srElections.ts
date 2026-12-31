@@ -67,6 +67,9 @@ export type SrElection = {
   // the launch and celebration banners to their "last SR election of your MBA"
   // wording; otherwise they use the plain wording.
   isFinalElection?: boolean;
+  // True hides each SR's email and phone on the Results cards (name, course,
+  // section and roll number only). Leave out to show them, as before.
+  hideSrContacts?: boolean;
   // Tie-break re-elections (see SrRunoff). Leave out when there are none.
   runoffs?: SrRunoff[];
 };
@@ -98,6 +101,7 @@ const ELECTIONS: Record<'MBA1' | 'MBA2', SrElection> = {
     votingCloseAt: new Date('2026-12-26T23:59:59+05:30'),
     excludedSubjects: [],
     previousTerm: TERM_2,
+    hideSrContacts: true,
     // Tie-break re-elections after the main vote. Voting window is PROPOSED:
     // change opensAt / closesAt here. Needs supabase/sr-elections-term-iii/
     // step5_runoff_table.sql run first.

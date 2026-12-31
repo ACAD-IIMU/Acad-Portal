@@ -342,6 +342,7 @@ export default async function SrElectionsPage() {
     ) : (
       <Results
         rows={resultsRows}
+        showContacts={!election.hideSrContacts}
         disputes={
           disputesOpen && election.disputesCloseAt
             ? {

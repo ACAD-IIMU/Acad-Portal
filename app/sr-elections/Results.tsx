@@ -39,6 +39,7 @@ export type SrRow = {
   isViewer: boolean; // the viewer IS this SR — no point disputing themselves
 };
 
+
 // Present only while disputes are open; carries who the email is from.
 export type DisputeWindow = {
   term: string;
@@ -98,11 +99,13 @@ function SrCard({
   row,
   color,
   canDispute,
+  showContacts,
   onDispute
 }: {
   row: SrRow;
   color: string;
   canDispute: boolean;
+  showContacts: boolean;
   onDispute: () => void;
 }) {
   return (
@@ -133,16 +136,18 @@ function SrCard({
         </div>
       </div>
 
-      <div className="flex flex-col gap-1 pt-1 border-t border-line text-xs">
-        <a href={`mailto:${row.email}`} className="text-brand-700 hover:underline truncate" title={row.email}>
-          {row.email}
-        </a>
-        {row.phone && (
-          <a href={`tel:${row.phone}`} className="text-brand-700 hover:underline">
-            {row.phone}
+      {showContacts && (
+        <div className="flex flex-col gap-1 pt-1 border-t border-line text-xs">
+          <a href={`mailto:${row.email}`} className="text-brand-700 hover:underline truncate" title={row.email}>
+            {row.email}
           </a>
-        )}
-      </div>
+          {row.phone && (
+            <a href={`tel:${row.phone}`} className="text-brand-700 hover:underline">
+              {row.phone}
+            </a>
+          )}
+        </div>
+      )}
 
       {canDispute && (
         <div className="pt-2 border-t border-line">
@@ -159,7 +164,15 @@ function SrCard({
   );
 }
 
-export default function Results({ rows, disputes = null }: { rows: SrRow[]; disputes?: DisputeWindow }) {
+export default function Results({
+  rows,
+  disputes = null,
+  showContacts = true
+}: {
+  rows: SrRow[];
+  disputes?: DisputeWindow;
+  showContacts?: boolean;
+}) {
   const [query, setQuery] = useState('');
   const [confirming, setConfirming] = useState<SrRow | null>(null);
 
@@ -200,6 +213,7 @@ export default function Results({ rows, disputes = null }: { rows: SrRow[]; disp
             row={r}
             color={colorForSubject(r.subjectName, uniqueSubjects)}
             canDispute={disputes !== null && !r.isViewer}
+            showContacts={showContacts}
             onDispute={() => setConfirming(r)}
           />
         );
