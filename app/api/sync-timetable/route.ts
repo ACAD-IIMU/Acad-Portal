@@ -119,7 +119,13 @@ const BATCH_CONFIGS: Record<
     terms: [TERM_2, TERM_3],
     batchLabel: "MBA 2026-28",
     isNativeSheet: true,
-    parse: async (buffer, term) => (await import("@/lib/parseGridTimetable")).parseGridTimetableWorkbook(buffer, term),
+    // Term II's tab is a grid (one column group per section) -> parseGridTimetable. Term III's tab
+    // (Jan 2027) is laid out like MBA2's: Month/Date/Day, then six time-slot columns S1-S6, each
+    // cell listing "COURSE (Sec) - Sn (room) / ..." -> the slot-column parser already used for MBA2.
+    parse: async (buffer, term) =>
+      term === TERM_3
+        ? (await import("@/lib/parseTimetable")).parseTimetableWorkbook(buffer, term)
+        : (await import("@/lib/parseGridTimetable")).parseGridTimetableWorkbook(buffer, term),
   },
 };
 
