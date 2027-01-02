@@ -49,6 +49,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { TERM_5 } from '@/lib/term5';
 import { TERM_6 } from '@/lib/term6';
 import { TERM_2 } from '@/lib/term2';
+import { TERM_3 } from '@/lib/term3';
 
 // ---------- configuration ----------
 
@@ -63,7 +64,7 @@ import { TERM_2 } from '@/lib/term2';
 // classes are never touched.
 export const BATCH_TERMS: Record<string, string[]> = {
   'MBA 2025-27': [TERM_5, TERM_6],
-  'MBA 2026-28': [TERM_2]
+  'MBA 2026-28': [TERM_2, TERM_3]
 };
 
 // How classes are grouped into section calendars, per batch.

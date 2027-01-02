@@ -8,6 +8,7 @@ import MonthView from './MonthView';
 import WrappedBanner from './WrappedBanner';
 import { TERM_5 } from '@/lib/term5';
 import { TERM_2 } from '@/lib/term2';
+import { TERM_3 } from '@/lib/term3';
 import { TERM_6 } from '@/lib/term6';
 
 // This page is per-student personalized (enrollments, own sessions, own events) — it must
@@ -93,7 +94,7 @@ export default async function HomePage() {
   // the calendar now to plan for it. Once Term V is over, drop TERM_5 here (and in the
   // mba2 entry of app/api/sync-timetable/route.ts).
   const isMba1 = student?.cohort === 'MBA1';
-  const studentTerms = isMba1 ? [TERM_2] : [TERM_5, TERM_6];
+  const studentTerms = isMba1 ? [TERM_2, TERM_3] : [TERM_5, TERM_6];
   const studentBatchLabel = student?.batch_label;
 
   // Round 2 — needs the student's id / term / batch.

@@ -8,6 +8,7 @@ import type { EndTermExamEntry } from "@/lib/parseGridTimetable";
 import { driveForServiceAccount, TIMETABLE_SERVICE_ACCOUNT } from "@/lib/googleClients";
 import { TERM_5 } from "@/lib/term5";
 import { TERM_2 } from "@/lib/term2";
+import { TERM_3 } from "@/lib/term3";
 import { TERM_6 } from "@/lib/term6";
 
 // CPU (Nov 2026 fix — Vercel Hobby bills Active CPU, 4 h/month free):
@@ -112,7 +113,10 @@ const BATCH_CONFIGS: Record<
     // enough on its own to make this route read the "Term-II" tab instead --
     // no parser change needed, and nothing here needs a new fileId.
     fileId: "1U-SwYxSrFhmrfggRaVtp-v3zmnH1cKAATvjzHskArps", // MBA 2026-28 Batch Timetable (native Google Sheet)
-    terms: [TERM_2],
+    // Term III (Jan 2027) is read from the "Term-III" tab of the same workbook, alongside Term II
+    // so Term II's last classes/exams still show. Once Term II is over, drop TERM_2 here and in
+    // BATCH_TERMS (lib/calendarInvites.ts), lib/googleCalendar.ts and app/home/page.tsx.
+    terms: [TERM_2, TERM_3],
     batchLabel: "MBA 2026-28",
     isNativeSheet: true,
     parse: async (buffer, term) => (await import("@/lib/parseGridTimetable")).parseGridTimetableWorkbook(buffer, term),
