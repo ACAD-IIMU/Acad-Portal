@@ -661,9 +661,13 @@ export function buildClassEntries(data: BatchData, model: FeedModel): { entries:
         ? ` · Session ${s.session_number}`
         : '';
     const section = s.section_id ? data.sectionLabel.get(s.section_id) : null;
+    // Term III onward shows the section in the title ("CSS (A) · Session 3") so students can
+    // see it at a glance. Limited to Term III on purpose: changing the title of classes already on
+    // calendars (Term II, MBA2) would rewrite every one of them and send change alerts.
+    const titleSection = section && s.term === TERM_3 ? ` (${section})` : '';
     entries.push({
       origin,
-      summary: `${name}${suffix}`,
+      summary: `${name}${titleSection}${suffix}`,
       descriptionLines: [
         section ? `Section ${section}` : combined ? 'All sections (combined session)' : null,
         s.room ? `Room ${s.room}` : null
