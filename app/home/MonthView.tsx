@@ -15,6 +15,7 @@ type SessionRow = {
   session_number: number;
   session_label: string | null;
   subjects: { name: string } | null;
+  sections?: { section_label: string | null } | null;
 };
 type EventRow = { id: string; event_date: string; type: string; label: string; location?: string | null };
 
@@ -112,13 +113,14 @@ export default function MonthView({
   const monthLabel = `${MONTH_NAMES[m]} ${y}`;
 
   const eventsByDate = useMemo(() => {
-    const map: Record<string, { time?: string; label: string; flag?: string; room?: string | null; sessionNumber?: number; sessionLabel?: string | null }[]> = {};
+    const map: Record<string, { time?: string; label: string; flag?: string; room?: string | null; section?: string | null; sessionNumber?: number; sessionLabel?: string | null }[]> = {};
     sessions.forEach((s) => {
       const key = s.session_date;
       (map[key] ??= []).push({
         time: formatTime12h(s.start_time),
         label: s.subjects?.name ?? 'Session',
         room: s.room,
+        section: s.sections?.section_label ?? null,
         sessionNumber: s.session_number,
         sessionLabel: s.session_label
       });
@@ -253,7 +255,7 @@ export default function MonthView({
                     className="text-[10.5px] mt-0.5 px-1.5 py-0.5 rounded text-white truncate"
                     style={{ background: colorForSubject(e.label, uniqueSubjects) }}
                   >
-                    {e.time} {e.label}
+                    {e.time} {e.label}{e.section ? ` (${e.section})` : ''}
                     {e.sessionLabel ? ` ${e.sessionLabel}` : e.sessionNumber ? ` S${e.sessionNumber}` : ''}
                   </div>
                 )
@@ -286,7 +288,7 @@ function DayOverlay({
   onClose
 }: {
   dateKey: string;
-  events: { time?: string; label: string; flag?: string; room?: string | null; sessionNumber?: number; sessionLabel?: string | null }[];
+  events: { time?: string; label: string; flag?: string; room?: string | null; section?: string | null; sessionNumber?: number; sessionLabel?: string | null }[];
   subjectColors: string[];
   onClose: () => void;
 }) {
@@ -320,6 +322,7 @@ function DayOverlay({
                 <span className="font-mono text-xs text-inkFaint w-16 shrink-0">{e.time}</span>
                 <span className="flex-1">
                   {e.label}
+                  {e.section ? <span className="text-inkFaint"> (Sec {e.section})</span> : null}
                   {e.sessionLabel ? (
                     <span className="text-inkFaint"> {e.sessionLabel}</span>
                   ) : e.sessionNumber ? (
